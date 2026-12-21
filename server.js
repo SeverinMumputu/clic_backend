@@ -1,0 +1,2268 @@
+const express = require("express");
+const cors = require("cors");
+const mysql = require("mysql2/promise");
+const crypto = require("crypto");
+const { OAuth2Client } = require("google-auth-library");
+require("dotenv").config();
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// =====================================================
+// CONFIGURATION CORS — FRONTEND CLIC
+// =====================================================
+const ORIGINES_AUTORISEES = new Set(
+    (process.env.FRONTEND_ORIGINS || "http://localhost:1122")
+        .split(",")
+        .map(valeur => valeur.trim())
+        .filter(Boolean)
+);
+
+const corsOptions = {
+    origin: (origine, callback) => {
+
+        // Autoriser les requêtes sans origine
+        // (ex. : certains appels serveur à serveur).
+        if (!origine) {
+            return callback(null, true);
+        }
+
+        if (ORIGINES_AUTORISEES.has(origine)) {
+            return callback(null, true);
+        }
+
+        console.warn(`[CORS] Origine refusée : ${origine}`);
+
+        return callback(
+            new Error(`Origine non autorisée : ${origine}`)
+        );
+    },
+
+    credentials: true,
+
+    methods: [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "OPTIONS"
+    ],
+
+    allowedHeaders: [
+        "Content-Type",
+        "Authorization"
+    ],
+
+    optionsSuccessStatus: 204
+};
+
+// CORS doit être activé avant les routes API.
+app.use(cors(corsOptions));
+app.use(express.json({ limit: "20kb" }));
+
+/*
+const pool = mysql.createPool({
+    host: process.env.DB_HOST || "localhost",
+    port: Number(process.env.DB_PORT || 3306),
+    user: process.env.DB_USER || "root",
+    password: process.env.DB_PASSWORD || "",
+    database: process.env.DB_NAME || "clic",
+    waitForConnections: true,
+    connectionLimit: 10,
+    queueLimit: 0,
+    charset: "utf8mb4"
+});*/
+
+
+// =====================================================
+// CONFIGURATION MYSQL — LOCAL ET PRODUCTION
+// =====================================================
+
+const EST_VERCEL = process.env.VERCEL === "1";
+
+const EST_PRODUCTION =
+    process.env.NODE_ENV === "production" ||
+    process.env.VERCEL_ENV === "production";
+
+// Configuration de l'hôte
+const DB_HOST = String(
+    process.env.DB_HOST ||
+    (EST_PRODUCTION ? "" : "127.0.0.1")
+).trim();
+
+// Configuration du port
+const DB_PORT = Number(
+    process.env.DB_PORT || (EST_PRODUCTION ? 4000 : 3306)
+);
+
+// Configuration SSL
+const DB_SSL = String(
+    process.env.DB_SSL || "false"
+).toLowerCase() === "true";
+
+// Vérification des paramètres obligatoires en production
+if (EST_PRODUCTION) {
+
+    const variablesObligatoires = [
+        "DB_HOST",
+        "DB_USER",
+        "DB_PASSWORD",
+        "DB_NAME"
+    ];
+
+    const variablesManquantes = variablesObligatoires.filter(
+        nom => !String(process.env[nom] || "").trim()
+    );
+
+    if (variablesManquantes.length > 0) {
+        throw new Error(
+            `[MYSQL] Variables manquantes : ${variablesManquantes.join(", ")}`
+        );
+    }
+
+    if (
+        ["localhost", "127.0.0.1", "::1"].includes(DB_HOST.toLowerCase())
+    ) {
+        throw new Error(
+            "[MYSQL] Une base distante est obligatoire en production. localhost est interdit."
+        );
+    }
+
+    if (!DB_SSL) {
+        throw new Error(
+            "[MYSQL] SSL doit être activé pour la connexion distante en production."
+        );
+    }
+}
+
+if (!Number.isInteger(DB_PORT) || DB_PORT <= 0 || DB_PORT > 65535) {
+    throw new Error("[MYSQL] Port de connexion invalide.");
+}
+
+// Création du pool MySQL
+const pool = mysql.createPool({
+
+    host: DB_HOST,
+    port: DB_PORT,
+
+    user: process.env.DB_USER || "root",
+    password: process.env.DB_PASSWORD || "",
+    database: process.env.DB_NAME || "clic",
+
+    // Connexion TLS pour TiDB Cloud
+    ssl: DB_SSL
+        ? {
+            minVersion: "TLSv1.2",
+            rejectUnauthorized: true
+        }
+        : undefined,
+
+    waitForConnections: true,
+
+    // Limiter les connexions ouvertes par instance Vercel
+    connectionLimit: Number(
+        process.env.DB_CONNECTION_LIMIT ||
+        (EST_VERCEL ? 3 : 10)
+    ),
+
+    queueLimit: 0,
+
+    connectTimeout: 10000,
+
+    charset: "utf8mb4"
+});
+
+// Gestion du cycle de vie des connexions sur Vercel
+if (EST_VERCEL) {
+
+    const { attachDatabasePool } = require("@vercel/functions");
+
+    attachDatabasePool(pool);
+
+}
+
+// Informations de configuration
+console.log(
+    `[MYSQL] Environnement : ${EST_PRODUCTION ? "PRODUCTION" : "DEVELOPPEMENT"}`
+);
+
+console.log(
+    `[MYSQL] Serveur : ${EST_PRODUCTION ? "BASE DISTANTE" : DB_HOST}`
+);
+
+
+// =====================================================
+// OPTGATEWAY — INITIALISATION DU SDK
+// =====================================================
+
+let OPTGatewaySDK = null;
+let optgateway = null;
+
+async function initialiserOptGateway() {
+
+    if (!process.env.OPTGATEWAY_KEY) {
+        throw new Error(
+            "OPTGATEWAY_KEY est absent du fichier .env."
+        );
+    }
+
+    if (!process.env.OPTGATEWAY_WEBHOOK_SECRET) {
+        throw new Error(
+            "OPTGATEWAY_WEBHOOK_SECRET est absent du fichier .env."
+        );
+    }
+
+    const sdk = await import("@enywork/optgateway");
+
+    OPTGatewaySDK = sdk.default;
+
+    optgateway = new OPTGatewaySDK(
+        process.env.OPTGATEWAY_KEY,
+        {
+            baseUrl: "https://pay.optgateway.com"
+        }
+    );
+
+    console.log("[OPTGATEWAY] SDK initialisé.");
+}
+
+// =====================================================
+// AUTHENTIFICATION GOOGLE ET SESSIONS CLIC
+// =====================================================
+
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+const NOM_COOKIE_SESSION = "clic_session";
+const NOM_COOKIE_NONCE = "clic_google_nonce";
+const DUREE_SESSION_MS = 30 * 24 * 60 * 60 * 1000; // 30 jours
+
+function lireCookie(req, nomRecherche) {
+    const entete = req.headers.cookie || "";
+
+    for (const element of entete.split(";")) {
+        const separateur = element.indexOf("=");
+        if (separateur < 0) continue;
+
+        const nom = element.slice(0, separateur).trim();
+        if (nom !== nomRecherche) continue;
+
+        const valeur = element.slice(separateur + 1).trim();
+        try {
+            return decodeURIComponent(valeur);
+        } catch (_) {
+            return valeur;
+        }
+    }
+
+    return null;
+}
+
+function optionsCookie(dureeMs) {
+    const sameSite = String(process.env.COOKIE_SAME_SITE || "Lax").toLowerCase();
+    const secureForce = process.env.COOKIE_SECURE;
+    const secure = secureForce === "true" ||
+        (secureForce !== "false" && process.env.NODE_ENV === "production") ||
+        sameSite === "none";
+
+    const options = {
+        httpOnly: true,
+        secure,
+        sameSite,
+        path: "/"
+    };
+
+    if (typeof dureeMs === "number") options.maxAge = dureeMs;
+    return options;
+}
+
+function effacerCookie(res, nom) {
+    const options = optionsCookie();
+    delete options.maxAge;
+    res.clearCookie(nom, options);
+}
+
+function verifierOrigineNavigateur(req, res, next) {
+    const origine = req.get("Origin");
+
+    if (origine && !ORIGINES_AUTORISEES.has(origine)) {
+        return res.status(403).json({
+            success: false,
+            message: "Origine non autorisée. Vérifiez FRONTEND_ORIGINS dans le fichier .env."
+        });
+    }
+
+    next();
+}
+
+function empreinteJeton(jeton) {
+    return crypto.createHash("sha256").update(jeton).digest("hex");
+}
+
+async function exigerAuthentification(req, res, next) {
+    try {
+        const jeton = lireCookie(req, NOM_COOKIE_SESSION);
+
+        if (!jeton) {
+            return res.status(401).json({
+                success: false,
+                message: "Vous devez vous connecter pour accéder à cette ressource."
+            });
+        }
+
+        const empreinte = empreinteJeton(jeton);
+        const [lignes] = await pool.execute(
+            `SELECT
+                s.id AS session_id,
+                u.id,
+                u.prenom,
+                u.nom,
+                u.nom_affiche,
+                u.adresse_email,
+                u.date_verification_email,
+                u.telephone,
+                u.date_verification_telephone,
+                u.url_photo_profil,
+                u.statut
+             FROM sessions_utilisateurs s
+             INNER JOIN utilisateurs u ON u.id = s.utilisateur_id
+             WHERE s.empreinte_jeton = ?
+               AND s.date_revocation IS NULL
+               AND s.date_expiration > NOW()
+             LIMIT 1`,
+            [empreinte]
+        );
+
+        if (lignes.length === 0 || lignes[0].statut !== "actif") {
+            effacerCookie(res, NOM_COOKIE_SESSION);
+            return res.status(401).json({
+                success: false,
+                message: "Votre session a expiré. Veuillez vous reconnecter."
+            });
+        }
+
+        req.utilisateur = lignes[0];
+        req.sessionId = lignes[0].session_id;
+        next();
+
+    } catch (error) {
+        console.error("[AUTH] Vérification de session impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de vérifier votre session."
+        });
+    }
+}
+
+function presenterUtilisateur(utilisateur) {
+    const nomComplet = utilisateur.nom_affiche ||
+        [utilisateur.prenom, utilisateur.nom].filter(Boolean).join(" ") ||
+        utilisateur.adresse_email;
+
+    return {
+        id: Number(utilisateur.id),
+        name: nomComplet,
+        firstName: utilisateur.prenom || "",
+        lastName: utilisateur.nom || "",
+        email: utilisateur.adresse_email,
+        emailVerified: Boolean(utilisateur.date_verification_email),
+        phone: utilisateur.telephone || "",
+        phoneVerified: Boolean(utilisateur.date_verification_telephone),
+        picture: utilisateur.url_photo_profil || ""
+    };
+}
+
+const creerModuleAbonnements = require("./abonnements");
+
+const abonnementService = creerModuleAbonnements({
+    app,
+    pool,
+    exigerAuthentification,
+    verifierOrigineNavigateur
+});
+
+// Informations publiques nécessaires au bouton Google Identity Services.
+app.get("/api/auth/google/config", (req, res) => {
+    if (!process.env.GOOGLE_CLIENT_ID) {
+        return res.status(503).json({
+            success: false,
+            message: "GOOGLE_CLIENT_ID n'est pas configuré dans le fichier .env."
+        });
+    }
+
+    return res.json({
+        success: true,
+        clientId: process.env.GOOGLE_CLIENT_ID
+    });
+});
+
+// Le nonce lie le jeton Google à cette tentative et réduit les risques de rejeu.
+app.get("/api/auth/google/nonce", verifierOrigineNavigateur, (req, res) => {
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    res.cookie(NOM_COOKIE_NONCE, nonce, optionsCookie(5 * 60 * 1000));
+    return res.json({ success: true, nonce });
+});
+
+// Connexion et inscription Google utilisent le même point d'entrée.
+app.post("/api/auth/google", verifierOrigineNavigateur, async (req, res) => {
+    const credential = String(req.body.credential || "");
+    const nonceCookie = lireCookie(req, NOM_COOKIE_NONCE);
+
+    // Le nonce est à usage unique : on efface le cookie dès réception.
+    effacerCookie(res, NOM_COOKIE_NONCE);
+
+    if (!credential || !nonceCookie) {
+        return res.status(400).json({
+            success: false,
+            message: "La réponse Google est incomplète. Veuillez recommencer."
+        });
+    }
+
+    if (!process.env.GOOGLE_CLIENT_ID) {
+        return res.status(503).json({
+            success: false,
+            message: "L'authentification Google n'est pas configurée sur le serveur."
+        });
+    }
+
+    let connexion;
+
+    try {
+        const ticket = await googleClient.verifyIdToken({
+            idToken: credential,
+            audience: process.env.GOOGLE_CLIENT_ID
+        });
+        const donneesGoogle = ticket.getPayload();
+
+        if (!donneesGoogle ||
+            !donneesGoogle.sub ||
+            !donneesGoogle.email ||
+            donneesGoogle.email_verified !== true ||
+            !["accounts.google.com", "https://accounts.google.com"].includes(donneesGoogle.iss)) {
+            return res.status(401).json({
+                success: false,
+                message: "Google n'a pas fourni une identité vérifiée et valide."
+            });
+        }
+
+        if (!donneesGoogle.nonce ||
+            donneesGoogle.nonce.length !== nonceCookie.length ||
+            !crypto.timingSafeEqual(Buffer.from(donneesGoogle.nonce), Buffer.from(nonceCookie))) {
+            return res.status(401).json({
+                success: false,
+                message: "La vérification de sécurité Google a échoué. Recommencez la connexion."
+            });
+        }
+
+        const email = String(donneesGoogle.email).trim().toLowerCase();
+        const prenom = donneesGoogle.given_name || null;
+        const nom = donneesGoogle.family_name || null;
+        const nomAffiche = donneesGoogle.name || [prenom, nom].filter(Boolean).join(" ") || email;
+        const photo = donneesGoogle.picture || null;
+
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
+
+        let utilisateurId;
+        let utilisateurStatut;
+        let nouveauCompte = false;
+
+        // 1. Recherche prioritaire par l'identifiant Google stable (sub).
+        const [identites] = await connexion.execute(
+            `SELECT
+                ia.id AS identite_id,
+                ia.utilisateur_id,
+                u.statut
+             FROM identites_authentification ia
+             INNER JOIN utilisateurs u ON u.id = ia.utilisateur_id
+             WHERE ia.fournisseur = 'google'
+               AND ia.identifiant_fournisseur = ?
+             LIMIT 1
+             FOR UPDATE`,
+            [donneesGoogle.sub]
+        );
+
+        if (identites.length > 0) {
+            utilisateurId = identites[0].utilisateur_id;
+            utilisateurStatut = identites[0].statut;
+
+            await connexion.execute(
+                `UPDATE identites_authentification
+                 SET adresse_email_fournisseur = ?,
+                     email_fournisseur_verifie = TRUE,
+                     nom_fournisseur = ?,
+                     url_photo_fournisseur = ?,
+                     derniere_connexion = NOW()
+                 WHERE id = ?`,
+                [email, nomAffiche, photo, identites[0].identite_id]
+            );
+
+        } else {
+            // 2. Si un compte possède déjà cet e-mail, on ne le lie automatiquement
+            // que lorsque Google fait autorité sur cette adresse (Gmail ou Workspace).
+            const [utilisateursExistants] = await connexion.execute(
+                `SELECT id, statut
+                 FROM utilisateurs
+                 WHERE adresse_email = ?
+                 LIMIT 1
+                 FOR UPDATE`,
+                [email]
+            );
+
+            if (utilisateursExistants.length > 0) {
+                const googleEstAutorite = email.endsWith("@gmail.com") || Boolean(donneesGoogle.hd);
+
+                if (!googleEstAutorite) {
+                    await connexion.rollback();
+                    return res.status(409).json({
+                        success: false,
+                        message: "Un compte utilise déjà cette adresse e-mail. Une vérification supplémentaire est nécessaire avant de relier Google."
+                    });
+                }
+
+                utilisateurId = utilisateursExistants[0].id;
+                utilisateurStatut = utilisateursExistants[0].statut;
+
+                await connexion.execute(
+                    `INSERT INTO identites_authentification (
+                        utilisateur_id, fournisseur, identifiant_fournisseur,
+                        adresse_email_fournisseur, email_fournisseur_verifie,
+                        nom_fournisseur, url_photo_fournisseur, derniere_connexion
+                    ) VALUES (?, 'google', ?, ?, TRUE, ?, ?, NOW())`,
+                    [utilisateurId, donneesGoogle.sub, email, nomAffiche, photo]
+                );
+
+            } else {
+                // 3. Première connexion : création du compte CLIC.
+                const [creation] = await connexion.execute(
+                    `INSERT INTO utilisateurs (
+                        prenom,
+                        nom,
+                        nom_affiche,
+                        adresse_email,
+                        date_verification_email,
+                        url_photo_profil,
+                        statut,
+                        derniere_connexion
+                    ) VALUES (?, ?, ?, ?, NOW(), ?, 'actif', NOW())`,
+                    [prenom, nom, nomAffiche, email, photo]
+                );
+
+                utilisateurId = creation.insertId;
+                utilisateurStatut = "actif";
+                nouveauCompte = true;
+
+                await connexion.execute(
+                    `INSERT INTO identites_authentification (
+                        utilisateur_id, fournisseur, identifiant_fournisseur,
+                        adresse_email_fournisseur, email_fournisseur_verifie,
+                        nom_fournisseur, url_photo_fournisseur, derniere_connexion
+                    ) VALUES (?, 'google', ?, ?, TRUE, ?, ?, NOW())`,
+                    [utilisateurId, donneesGoogle.sub, email, nomAffiche, photo]
+                );
+            }
+        }
+
+        if (utilisateurStatut !== "actif") {
+            await connexion.rollback();
+            return res.status(403).json({
+                success: false,
+                message: "Ce compte CLIC n'est pas actif. Veuillez contacter l'assistance."
+            });
+        }
+
+        await connexion.execute(
+            `UPDATE utilisateurs
+             SET derniere_connexion = NOW(),
+                 date_verification_email = COALESCE(date_verification_email, NOW())
+             WHERE id = ?`,
+            [utilisateurId]
+        );
+
+        // 4. Création d'une session CLIC indépendante du jeton Google.
+        const jetonSession = crypto.randomBytes(32).toString("hex");
+        const empreinte = empreinteJeton(jetonSession);
+        const agent = String(req.get("User-Agent") || "").slice(0, 1000) || null;
+
+        await connexion.execute(
+            `INSERT INTO sessions_utilisateurs (
+                utilisateur_id, empreinte_jeton, date_expiration, agent_utilisateur
+             ) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 30 DAY), ?)`,
+            [utilisateurId, empreinte, agent]
+        );
+
+        const [profils] = await connexion.execute(
+            `SELECT id, prenom, nom, nom_affiche, adresse_email,
+                    date_verification_email, telephone,
+                    date_verification_telephone, url_photo_profil, statut
+             FROM utilisateurs WHERE id = ? LIMIT 1`,
+            [utilisateurId]
+        );
+
+        await connexion.commit();
+
+        res.cookie(NOM_COOKIE_SESSION, jetonSession, optionsCookie(DUREE_SESSION_MS));
+
+        return res.json({
+            success: true,
+            message: nouveauCompte ? "Votre compte CLIC a été créé." : "Connexion réussie.",
+            nouveauCompte,
+            user: presenterUtilisateur(profils[0])
+        });
+
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+        console.error("[AUTH] Connexion Google impossible :", error.message);
+
+        if (error && error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "Ce compte est en cours de création. Veuillez recommencer dans quelques instants."
+            });
+        }
+
+        const erreurBaseDeDonnees = Boolean(error && (
+            String(error.code || "").startsWith("ER_") ||
+            ["ECONNREFUSED", "ETIMEDOUT", "PROTOCOL_CONNECTION_LOST"].includes(error.code)
+        ));
+
+        return res.status(erreurBaseDeDonnees ? 500 : 401).json({
+            success: false,
+            message: erreurBaseDeDonnees
+                ? "Le service CLIC ne peut pas enregistrer votre session pour le moment."
+                : "Impossible de vérifier votre compte Google. Veuillez réessayer."
+        });
+
+    } finally {
+        if (connexion) connexion.release();
+    }
+});
+
+// Informations de l'utilisateur connecté.
+app.get("/api/auth/me", exigerAuthentification, (req, res) => {
+    return res.json({
+        success: true,
+        user: presenterUtilisateur(req.utilisateur)
+    });
+});
+
+// Révocation de la session et suppression du cookie du navigateur.
+app.post("/api/auth/logout", verifierOrigineNavigateur, async (req, res) => {
+    const jeton = lireCookie(req, NOM_COOKIE_SESSION);
+
+    try {
+        if (jeton) {
+            await pool.execute(
+                `UPDATE sessions_utilisateurs
+                 SET date_revocation = NOW()
+                 WHERE empreinte_jeton = ? AND date_revocation IS NULL`,
+                [empreinteJeton(jeton)]
+            );
+        }
+
+        effacerCookie(res, NOM_COOKIE_SESSION);
+        return res.json({ success: true, message: "Déconnexion réussie." });
+    } catch (error) {
+        console.error("[AUTH] Erreur de déconnexion :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de terminer la session."
+        });
+    }
+});
+
+
+// =====================================================
+// 1 ter. PROFIL UTILISATEUR, BÉNÉFICIAIRES ET PRÉFÉRENCES
+// =====================================================
+
+// Téléphone RDC : stockage au format local 0XXXXXXXXX.
+function normaliserTelephoneRDC(valeur) {
+    let chiffres = String(valeur || "").replace(/\D/g, "");
+
+    if (chiffres.startsWith("243") && chiffres.length === 12) {
+        chiffres = `0${chiffres.slice(3)}`;
+    }
+
+    return chiffres;
+}
+
+function presenterBeneficiaire(ligne) {
+    return {
+        id: Number(ligne.id),
+        name: ligne.nom,
+        phone: ligne.telephone,
+        favorite: Boolean(ligne.est_favori),
+        createdAt: convertirDateISO(ligne.date_creation),
+        updatedAt: convertirDateISO(ligne.date_mise_a_jour)
+    };
+}
+
+// Modifier uniquement les informations CLIC.
+// L'e-mail reste géré et vérifié par Google.
+app.patch("/api/profile", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
+    const firstName = String(req.body.firstName || "").trim();
+    const lastName = String(req.body.lastName || "").trim();
+    const telephoneBrut = String(req.body.phone || "").trim();
+    const telephone = telephoneBrut
+        ? normaliserTelephoneRDC(telephoneBrut)
+        : null;
+
+    if (firstName.length > 100 || lastName.length > 100) {
+        return res.status(400).json({
+            success: false,
+            message: "Le prénom et le nom ne peuvent pas dépasser 100 caractères."
+        });
+    }
+
+    if (!firstName && !lastName) {
+        return res.status(400).json({
+            success: false,
+            message: "Veuillez renseigner au moins le prénom ou le nom."
+        });
+    }
+
+    if (telephone && !/^\d{10}$/.test(telephone)) {
+        return res.status(400).json({
+            success: false,
+            message: "Le numéro doit contenir 10 chiffres au format local RDC."
+        });
+    }
+
+    const nomAffiche =
+        [firstName, lastName].filter(Boolean).join(" ") ||
+        req.utilisateur.adresse_email;
+
+    const telephoneAChange =
+        (req.utilisateur.telephone || null) !== telephone;
+
+    try {
+        await pool.execute(
+            `UPDATE utilisateurs
+             SET prenom = ?,
+                 nom = ?,
+                 nom_affiche = ?,
+                 telephone = ?,
+                 date_verification_telephone =
+                    CASE WHEN ? = 1 THEN NULL ELSE date_verification_telephone END
+             WHERE id = ?`,
+            [
+                firstName || null,
+                lastName || null,
+                nomAffiche,
+                telephone,
+                telephoneAChange ? 1 : 0,
+                req.utilisateur.id
+            ]
+        );
+
+        const [profils] = await pool.execute(
+            `SELECT id, prenom, nom, nom_affiche, adresse_email,
+                    date_verification_email, telephone,
+                    date_verification_telephone, url_photo_profil
+             FROM utilisateurs
+             WHERE id = ?
+             LIMIT 1`,
+            [req.utilisateur.id]
+        );
+
+        return res.json({
+            success: true,
+            message: "Profil mis à jour.",
+            user: presenterUtilisateur(profils[0])
+        });
+
+    } catch (error) {
+        console.error("[PROFIL] Mise à jour impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible d'enregistrer vos informations."
+        });
+    }
+});
+
+// -------------------------
+// Bénéficiaires du compte
+// -------------------------
+
+app.get("/api/beneficiaries", exigerAuthentification, async (req, res) => {
+    try {
+        const [lignes] = await pool.execute(
+            `SELECT id, nom, telephone, est_favori, date_creation, date_mise_a_jour
+             FROM beneficiaires
+             WHERE utilisateur_id = ?
+             ORDER BY est_favori DESC, nom ASC, id ASC`,
+            [req.utilisateur.id]
+        );
+
+        return res.json({
+            success: true,
+            beneficiaries: lignes.map(presenterBeneficiaire)
+        });
+    } catch (error) {
+        console.error("[BENEFICIAIRES] Lecture impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de charger vos bénéficiaires."
+        });
+    }
+});
+
+app.post("/api/beneficiaries", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
+    const name = String(req.body.name || "").trim();
+    const phone = normaliserTelephoneRDC(req.body.phone);
+    const favorite = req.body.favorite === true;
+
+    if (!name || name.length > 150) {
+        return res.status(400).json({
+            success: false,
+            message: "Le nom du bénéficiaire est obligatoire (150 caractères maximum)."
+        });
+    }
+
+    if (!/^\d{10}$/.test(phone)) {
+        return res.status(400).json({
+            success: false,
+            message: "Le numéro du bénéficiaire doit contenir 10 chiffres."
+        });
+    }
+
+    let connexion;
+
+    try {
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
+
+        if (favorite) {
+            await connexion.execute(
+                "UPDATE beneficiaires SET est_favori = FALSE WHERE utilisateur_id = ?",
+                [req.utilisateur.id]
+            );
+        }
+
+        const [creation] = await connexion.execute(
+            `INSERT INTO beneficiaires (
+                utilisateur_id, nom, telephone, est_favori
+             ) VALUES (?, ?, ?, ?)`,
+            [req.utilisateur.id, name, phone, favorite]
+        );
+
+        const [lignes] = await connexion.execute(
+            `SELECT id, nom, telephone, est_favori, date_creation, date_mise_a_jour
+             FROM beneficiaires
+             WHERE id = ? AND utilisateur_id = ?
+             LIMIT 1`,
+            [creation.insertId, req.utilisateur.id]
+        );
+
+        await connexion.commit();
+
+        return res.status(201).json({
+            success: true,
+            beneficiary: presenterBeneficiaire(lignes[0])
+        });
+
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "Ce numéro est déjà enregistré dans vos bénéficiaires."
+            });
+        }
+
+        console.error("[BENEFICIAIRES] Création impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible d'enregistrer ce bénéficiaire."
+        });
+    } finally {
+        if (connexion) connexion.release();
+    }
+});
+
+app.put("/api/beneficiaries/:id", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
+    const id = Number(req.params.id);
+    const name = String(req.body.name || "").trim();
+    const phone = normaliserTelephoneRDC(req.body.phone);
+    const favorite = req.body.favorite === true;
+
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: "Identifiant de bénéficiaire invalide."
+        });
+    }
+
+    if (!name || name.length > 150 || !/^\d{10}$/.test(phone)) {
+        return res.status(400).json({
+            success: false,
+            message: "Vérifiez le nom et le numéro du bénéficiaire."
+        });
+    }
+
+    let connexion;
+
+    try {
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
+
+        const [existants] = await connexion.execute(
+            `SELECT id FROM beneficiaires
+             WHERE id = ? AND utilisateur_id = ?
+             LIMIT 1 FOR UPDATE`,
+            [id, req.utilisateur.id]
+        );
+
+        if (existants.length === 0) {
+            await connexion.rollback();
+            return res.status(404).json({
+                success: false,
+                message: "Bénéficiaire introuvable."
+            });
+        }
+
+        if (favorite) {
+            await connexion.execute(
+                `UPDATE beneficiaires
+                 SET est_favori = FALSE
+                 WHERE utilisateur_id = ? AND id <> ?`,
+                [req.utilisateur.id, id]
+            );
+        }
+
+        await connexion.execute(
+            `UPDATE beneficiaires
+             SET nom = ?, telephone = ?, est_favori = ?
+             WHERE id = ? AND utilisateur_id = ?`,
+            [name, phone, favorite, id, req.utilisateur.id]
+        );
+
+        const [lignes] = await connexion.execute(
+            `SELECT id, nom, telephone, est_favori, date_creation, date_mise_a_jour
+             FROM beneficiaires
+             WHERE id = ? AND utilisateur_id = ?
+             LIMIT 1`,
+            [id, req.utilisateur.id]
+        );
+
+        await connexion.commit();
+
+        return res.json({
+            success: true,
+            beneficiary: presenterBeneficiaire(lignes[0])
+        });
+
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "Ce numéro est déjà enregistré dans vos bénéficiaires."
+            });
+        }
+
+        console.error("[BENEFICIAIRES] Modification impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de modifier ce bénéficiaire."
+        });
+    } finally {
+        if (connexion) connexion.release();
+    }
+});
+
+app.delete("/api/beneficiaries/:id", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: "Identifiant de bénéficiaire invalide."
+        });
+    }
+
+    try {
+        const [resultat] = await pool.execute(
+            `DELETE FROM beneficiaires
+             WHERE id = ? AND utilisateur_id = ?`,
+            [id, req.utilisateur.id]
+        );
+
+        if (resultat.affectedRows === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Bénéficiaire introuvable."
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: "Bénéficiaire supprimé."
+        });
+    } catch (error) {
+        console.error("[BENEFICIAIRES] Suppression impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de supprimer ce bénéficiaire."
+        });
+    }
+});
+
+// -------------------------
+// Préférences utilisateur
+// La table est créée automatiquement au démarrage du backend.
+// -------------------------
+
+function exigerThor(req, res, next) {
+    const secretAttendu = process.env.THOR_API_TOKEN;
+    const autorisation = req.get("Authorization") || "";
+
+    const prefixe = "Bearer ";
+    const jeton = autorisation.startsWith(prefixe)
+        ? autorisation.slice(prefixe.length)
+        : "";
+
+    if (!secretAttendu || !jeton) {
+        return res.status(401).json({
+            success: false,
+            message: "Accès Thor non autorisé."
+        });
+    }
+
+    const fourni = Buffer.from(jeton);
+    const attendu = Buffer.from(secretAttendu);
+
+    if (
+        fourni.length !== attendu.length ||
+        !crypto.timingSafeEqual(fourni, attendu)
+    ) {
+        return res.status(401).json({
+            success: false,
+            message: "Accès Thor non autorisé."
+        });
+    }
+
+    next();
+}
+
+
+function presenterPreferences(ligne) {
+    return {
+        notificationsConfirmation: Boolean(ligne.notifications_confirmation),
+        notificationsEchecs: Boolean(ligne.notifications_echecs),
+        notificationsCommerciales: Boolean(ligne.notifications_commerciales)
+    };
+}
+
+async function obtenirOuCreerPreferences(utilisateurId) {
+    await pool.execute(
+        `INSERT IGNORE INTO preferences_utilisateurs (
+            utilisateur_id,
+            notifications_confirmation,
+            notifications_echecs,
+            notifications_commerciales
+         ) VALUES (?, TRUE, TRUE, FALSE)`,
+        [utilisateurId]
+    );
+
+    const [lignes] = await pool.execute(
+        `SELECT notifications_confirmation,
+                notifications_echecs,
+                notifications_commerciales
+         FROM preferences_utilisateurs
+         WHERE utilisateur_id = ?
+         LIMIT 1`,
+        [utilisateurId]
+    );
+
+    return lignes[0];
+}
+
+app.get("/api/preferences", exigerAuthentification, async (req, res) => {
+    try {
+        const preferences = await obtenirOuCreerPreferences(req.utilisateur.id);
+        return res.json({
+            success: true,
+            preferences: presenterPreferences(preferences)
+        });
+    } catch (error) {
+        console.error("[PREFERENCES] Lecture impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de charger vos préférences."
+        });
+    }
+});
+
+app.patch("/api/preferences", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
+    const correspondances = {
+        notificationsConfirmation: "notifications_confirmation",
+        notificationsEchecs: "notifications_echecs",
+        notificationsCommerciales: "notifications_commerciales"
+    };
+
+    const modifications = [];
+
+    for (const [cleAPI, colonneSQL] of Object.entries(correspondances)) {
+        if (Object.prototype.hasOwnProperty.call(req.body, cleAPI)) {
+            if (typeof req.body[cleAPI] !== "boolean") {
+                return res.status(400).json({
+                    success: false,
+                    message: `La préférence ${cleAPI} doit être un booléen.`
+                });
+            }
+
+            modifications.push({
+                colonne: colonneSQL,
+                valeur: req.body[cleAPI]
+            });
+        }
+    }
+
+    if (modifications.length === 0) {
+        return res.status(400).json({
+            success: false,
+            message: "Aucune préférence valide à enregistrer."
+        });
+    }
+
+    try {
+        await obtenirOuCreerPreferences(req.utilisateur.id);
+
+        const affectations = modifications.map(item => `${item.colonne} = ?`).join(", ");
+        const valeurs = modifications.map(item => item.valeur);
+
+        await pool.execute(
+            `UPDATE preferences_utilisateurs
+             SET ${affectations}
+             WHERE utilisateur_id = ?`,
+            [...valeurs, req.utilisateur.id]
+        );
+
+        const preferences = await obtenirOuCreerPreferences(req.utilisateur.id);
+
+        return res.json({
+            success: true,
+            message: "Préférences enregistrées.",
+            preferences: presenterPreferences(preferences)
+        });
+    } catch (error) {
+        console.error("[PREFERENCES] Enregistrement impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible d'enregistrer vos préférences."
+        });
+    }
+});
+
+// -------------------------
+// Sessions CLIC : consultation et révocation des autres appareils
+// -------------------------
+
+app.get("/api/auth/sessions", exigerAuthentification, async (req, res) => {
+    try {
+        const [lignes] = await pool.execute(
+            `SELECT id, agent_utilisateur, date_creation,
+                    date_expiration, date_revocation,
+                    (date_expiration <= NOW()) AS est_expire
+             FROM sessions_utilisateurs
+             WHERE utilisateur_id = ?
+             ORDER BY date_creation DESC
+             LIMIT 20`,
+            [req.utilisateur.id]
+        );
+
+        const sessions = lignes.map(ligne => ({
+            id: Number(ligne.id),
+            current: Number(ligne.id) === Number(req.sessionId),
+            userAgent: ligne.agent_utilisateur || "",
+            createdAt: convertirDateISO(ligne.date_creation),
+            expiresAt: convertirDateISO(ligne.date_expiration),
+            revokedAt: convertirDateISO(ligne.date_revocation),
+            status: ligne.date_revocation
+                ? "revoked"
+                : Boolean(ligne.est_expire)
+                    ? "expired"
+                    : "active"
+        }));
+
+        return res.json({ success: true, sessions });
+    } catch (error) {
+        console.error("[SESSIONS] Lecture impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de consulter les sessions CLIC."
+        });
+    }
+});
+
+app.delete("/api/auth/sessions/:id", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: "Identifiant de session invalide."
+        });
+    }
+
+    if (id === Number(req.sessionId)) {
+        return res.status(400).json({
+            success: false,
+            message: "Vous ne pouvez pas révoquer la session que vous utilisez actuellement."
+        });
+    }
+
+    try {
+        const [resultat] = await pool.execute(
+            `UPDATE sessions_utilisateurs
+             SET date_revocation = NOW()
+             WHERE id = ?
+               AND utilisateur_id = ?
+               AND date_revocation IS NULL`,
+            [id, req.utilisateur.id]
+        );
+
+        if (resultat.affectedRows === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Session introuvable ou déjà révoquée."
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: "Session CLIC révoquée."
+        });
+    } catch (error) {
+        console.error("[SESSIONS] Révocation impossible :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de révoquer cette session."
+        });
+    }
+});
+
+// =====================================================
+// 2. DONNÉES INITIALES : RÉSEAUX ET TYPES D'OFFRES
+// =====================================================
+// Ces données sont enregistrées automatiquement dans MySQL
+// au démarrage. Les insertions sont répétables sans créer
+// de doublons grâce aux contraintes UNIQUE de la base.
+
+const DONNEES_RESEAUX = [
+    { code: "vodacom", nom: "Vodacom" },
+    { code: "airtel", nom: "Airtel" },
+    { code: "orange", nom: "Orange" },
+    { code: "africell", nom: "Africell" }
+];
+
+const DONNEES_TYPES_OFFRES = [
+    { code: "credit", nom: "Crédit" },
+    { code: "internet", nom: "Internet" },
+    { code: "minutes", nom: "Minutes" },
+    { code: "sms", nom: "SMS" }
+];
+
+// =====================================================
+// 3. DONNÉES INITIALES : OFFRES ACTUELLEMENT CONFIGURÉES
+// =====================================================
+// Les montants et prix ci-dessous proviennent du OFFERS_DB
+// présent dans app.js. Les montants opérateur sont les valeurs
+// transmises au code USSD, et non le prix payé par le client.
+// Les offres minutes et SMS ne sont pas insérées : aucune offre
+// correspondante n'est actuellement configurée dans app.js.
+
+const DONNEES_OFFRES = [
+    // VODACOM — INTERNET
+    {
+        code: "v_i_1", reseau: "vodacom", type: "internet",
+        nom: "200 MB", montant: 30, unite: "unités", prix: 1000, validite: "72h"
+    },
+    {
+        code: "v_i_2", reseau: "vodacom", type: "internet",
+        nom: "2.5 GB", montant: 120, unite: "unités", prix: 2000, validite: "48h"
+    },
+
+    // VODACOM — CRÉDIT
+    {
+        code: "v_c_1", reseau: "vodacom", type: "credit",
+        nom: "Crédit 15 u", montant: 15, unite: "unités", prix: 500, validite: "Standard"
+    },
+
+    // AIRTEL — INTERNET
+    {
+        code: "a_i_1", reseau: "airtel", type: "internet",
+        nom: "1.2 GB", montant: 1000, unite: "unités", prix: 1000, validite: "24h"
+    },
+    {
+        code: "a_i_2", reseau: "airtel", type: "internet",
+        nom: "3 GB", montant: 2000, unite: "unités", prix: 2000, validite: "7 Jours"
+    },
+
+    // AIRTEL — CRÉDIT
+    {
+        code: "a_c_1", reseau: "airtel", type: "credit",
+        nom: "Crédit", montant: 1000, unite: "unités", prix: 1000, validite: "Standard"
+    },
+
+    // ORANGE — INTERNET
+    {
+        code: "o_i_1", reseau: "orange", type: "internet",
+        nom: "1 GB", montant: 1000, unite: "unités", prix: 1000, validite: "3 Jours"
+    },
+    {
+        code: "o_i_2", reseau: "orange", type: "internet",
+        nom: "4 GB", montant: 3000, unite: "unités", prix: 3000, validite: "7 Jours"
+    },
+
+    // ORANGE — CRÉDIT
+    {
+        code: "o_c_1", reseau: "orange", type: "credit",
+        nom: "Crédit", montant: 1000, unite: "unités", prix: 1000, validite: "Standard"
+    },
+
+    // AFRICELL — INTERNET
+    {
+        code: "af_i_1", reseau: "africell", type: "internet",
+        nom: "2 GB", montant: 1000, unite: "unités", prix: 1000, validite: "24h"
+    },
+    {
+        code: "af_i_2", reseau: "africell", type: "internet",
+        nom: "5 GB", montant: 2000, unite: "unités", prix: 2000, validite: "7 Jours"
+    },
+
+    // AFRICELL — CRÉDIT
+    {
+        code: "af_c_1", reseau: "africell", type: "credit",
+        nom: "Crédit", montant: 1000, unite: "unités", prix: 1000, validite: "Standard"
+    }
+];
+
+// =====================================================
+// 4. INITIALISATION DU CATALOGUE MYSQL
+// =====================================================
+
+async function initialiserCatalogue() {
+    const connexion = await pool.getConnection();
+
+    try {
+        await connexion.beginTransaction();
+
+        for (const reseau of DONNEES_RESEAUX) {
+            await connexion.execute(
+                `INSERT INTO reseaux (code, nom, actif)
+                 VALUES (?, ?, TRUE)
+                 ON DUPLICATE KEY UPDATE
+                    code = VALUES(code)`,
+                [reseau.code, reseau.nom]
+            );
+        }
+
+        for (const type of DONNEES_TYPES_OFFRES) {
+            await connexion.execute(
+                `INSERT INTO types_offres (code, nom, actif)
+                 VALUES (?, ?, TRUE)
+                 ON DUPLICATE KEY UPDATE
+                    code = VALUES(code)`,
+                [type.code, type.nom]
+            );
+        }
+
+        const [reseaux] = await connexion.execute(
+            "SELECT id, code FROM reseaux"
+        );
+        const [types] = await connexion.execute(
+            "SELECT id, code FROM types_offres"
+        );
+
+        const identifiantsReseaux = new Map(
+            reseaux.map(item => [item.code, item.id])
+        );
+        const identifiantsTypes = new Map(
+            types.map(item => [item.code, item.id])
+        );
+
+        for (const offre of DONNEES_OFFRES) {
+            const reseauId = identifiantsReseaux.get(offre.reseau);
+            const typeId = identifiantsTypes.get(offre.type);
+
+            if (!reseauId || !typeId) {
+                throw new Error(
+                    `Réseau ou type introuvable pour l'offre ${offre.code}.`
+                );
+            }
+
+            await connexion.execute(
+                `INSERT INTO offres (
+                    code,
+                    reseau_id,
+                    type_offre_id,
+                    nom,
+                    montant_operateur,
+                    libelle_unite,
+                    prix_vente_fc,
+                    validite,
+                    actif
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE)
+                ON DUPLICATE KEY UPDATE
+                    code = VALUES(code)`,
+                [
+                    offre.code,
+                    reseauId,
+                    typeId,
+                    offre.nom,
+                    offre.montant,
+                    offre.unite,
+                    offre.prix,
+                    offre.validite
+                ]
+            );
+        }
+
+        await connexion.commit();
+        console.log(
+            `[MYSQL] Catalogue initialisé : ${DONNEES_RESEAUX.length} réseaux, ` +
+            `${DONNEES_TYPES_OFFRES.length} types et ${DONNEES_OFFRES.length} offres.`
+        );
+
+    } catch (error) {
+        await connexion.rollback();
+        throw error;
+    } finally {
+        connexion.release();
+    }
+}
+
+// =====================================================
+// 5. CONFIGURATION DES CODES USSD
+// =====================================================
+// Ne jamais enregistrer ni afficher la chaîne USSD complète :
+// elle contient le PIN Voda-E injecté depuis le fichier .env.
+
+const PREFIXES_RESEAUX = {
+    vodacom: ["081", "082", "083", "086"],
+    airtel: ["099", "097"],
+    orange: ["089", "084", "085"],
+    africell: ["090", "080"]
+};
+
+const CONFIG_USSD = {
+    vodacom: {
+        credit: {
+            code: "*1117*01*{PIN}*{NUMERO}*{UNITES}#"
+        },
+        internet: {
+            code: "*1117*17*{PIN}*{NUMERO}*{UNITES}#"
+        }
+    },
+    airtel: {
+        credit: { code: null },
+        internet: { code: null }
+    },
+    orange: {
+        credit: { code: null },
+        internet: { code: null }
+    },
+    africell: {
+        credit: { code: null },
+        internet: { code: null }
+    }
+};
+
+function construireUSSD(reseau, type, telephone, montant) {
+    const configurationReseau = CONFIG_USSD[reseau];
+
+    if (!configurationReseau) {
+        throw new Error(`Réseau non configuré : ${reseau}`);
+    }
+
+    const configurationType = configurationReseau[type];
+
+    if (!configurationType || !configurationType.code) {
+        throw new Error(
+            `Code USSD non configuré pour ${reseau} / ${type}`
+        );
+    }
+
+    if (reseau === "vodacom" && ["credit", "internet"].includes(type)) {
+        const pin = process.env.VODA_E_PIN;
+
+        if (!pin || !/^\d+$/.test(pin)) {
+            throw new Error(
+                "PIN Voda-E absent ou invalide. Vérifiez VODA_E_PIN dans le fichier .env."
+            );
+        }
+
+        return configurationType.code
+            .replace("{PIN}", pin)
+            .replace("{NUMERO}", String(telephone).trim())
+            .replace("{UNITES}", String(montant).trim());
+    }
+
+    return `${configurationType.code}${telephone}*${montant}#`;
+}
+
+// =====================================================
+// 6. OUTILS COMMUNS POUR LES COMMANDES
+// =====================================================
+
+const STATUTS_API = {
+    en_attente: "pending",
+    en_cours: "processing",
+    terminee: "completed",
+    echouee: "failed"
+};
+
+function convertirDateISO(valeur) {
+    if (!valeur) return null;
+    const date = valeur instanceof Date ? valeur : new Date(valeur);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function presenterCommande(ligne) {
+    const statutTache = ligne.statut_tache || null;
+    const statutCommande = ligne.statut;
+    const tacheRecue = ["prise_en_charge", "terminee", "echouee"].includes(statutTache);
+    const tacheExecutee = ["terminee", "echouee"].includes(statutTache);
+
+    return {
+        id: Number(ligne.id),
+        publicId: ligne.reference_publique,
+        phone: ligne.telephone_destinataire,
+        amount: Number(ligne.montant_operateur),
+        network: ligne.code_reseau,
+        offerId: ligne.code_offre_enregistre,
+        type: ligne.code_type,
+        price: Number(ligne.prix_vente_fc),
+        modeAchat: ligne.mode_achat || "vente_unique",
+        abonnementId: ligne.abonnement_id ? Number(ligne.abonnement_id) : null,
+        status: STATUTS_API[statutCommande] || statutCommande,
+        createdAt: convertirDateISO(ligne.date_creation),
+        thor: {
+            received: tacheRecue,
+            executed: tacheExecutee
+        },
+        result: ligne.message_resultat
+            ? {
+                success: statutCommande === "terminee",
+                message: ligne.message_resultat,
+                receivedAt: convertirDateISO(ligne.date_completion)
+            }
+            : null
+    };
+}
+
+const REQUETE_COMMANDE = `
+    SELECT
+        c.id,
+        c.reference_publique,
+        c.telephone_destinataire,
+        c.montant_operateur,
+        c.prix_vente_fc,
+        c.mode_achat,
+        c.abonnement_id,
+        c.statut,
+        c.message_resultat,
+        c.date_creation,
+        c.date_completion,
+        c.code_offre_enregistre,
+        r.code AS code_reseau,
+        t.code AS code_type,
+        tt.statut AS statut_tache
+    FROM commandes c
+    INNER JOIN reseaux r ON r.id = c.reseau_id
+    INNER JOIN types_offres t ON t.id = c.type_offre_id
+    LEFT JOIN taches_thor tt ON tt.commande_id = c.id
+`;
+
+// =====================================================
+// 7. GET /api/offers
+// Lire les offres directement depuis MySQL.
+// =====================================================
+
+app.get("/api/offers", async (req, res) => {
+    try {
+        const { network, type } = req.query;
+
+        if (!network || !type) {
+            return res.status(400).json({
+                success: false,
+                message: "Le réseau et le type d'offre sont obligatoires."
+            });
+        }
+
+        const [offres] = await pool.execute(
+            `SELECT
+                o.code,
+                o.nom,
+                o.validite,
+                o.montant_operateur,
+                o.prix_vente_fc
+             FROM offres o
+             INNER JOIN reseaux r ON r.id = o.reseau_id
+             INNER JOIN types_offres t ON t.id = o.type_offre_id
+             WHERE r.code = ?
+               AND t.code = ?
+               AND r.actif = TRUE
+               AND t.actif = TRUE
+               AND o.actif = TRUE
+             ORDER BY o.prix_vente_fc ASC, o.id ASC`,
+            [String(network), String(type)]
+        );
+
+        return res.json({
+            success: true,
+            count: offres.length,
+            offers: offres.map(offre => ({
+                id: offre.code,
+                title: offre.nom,
+                duration: offre.validite || "",
+                price: `${new Intl.NumberFormat("fr-FR").format(Number(offre.prix_vente_fc))} FC`,
+                amount: Number(offre.montant_operateur)
+            }))
+        });
+
+    } catch (error) {
+        console.error("[MYSQL] Erreur GET /api/offers :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de charger les offres."
+        });
+    }
+});
+
+// =====================================================
+// 8. POST /api/orders
+// Enregistrer une commande dans commandes, taches_thor
+// et evenements_commandes.
+// La commande est associée à l'utilisateur authentifié.
+// =====================================================
+
+app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
+    console.log("\n[API] Nouvelle commande reçue.");
+
+    const telephoneBrut = String(req.body.phone || "");
+    let telephone = telephoneBrut.replace(/\D/g, "");
+    const { network, offerId, type } = req.body;
+
+    if (telephone.startsWith("243") && telephone.length === 12) {
+        telephone = `0${telephone.slice(3)}`;
+    }
+
+    if (!/^\d{10}$/.test(telephone)) {
+        return res.status(400).json({
+            success: false,
+            message: "Le numéro à recharger doit contenir 10 chiffres."
+        });
+    }
+
+    if (!network || !offerId || !type) {
+        return res.status(400).json({
+            success: false,
+            message: "Le réseau, le type et l'offre sont obligatoires."
+        });
+    }
+
+    const prefixesAutorises = PREFIXES_RESEAUX[network];
+    if (!prefixesAutorises || !prefixesAutorises.includes(telephone.slice(0, 3))) {
+        return res.status(400).json({
+            success: false,
+            message: "Le numéro ne correspond pas au réseau sélectionné."
+        });
+    }
+
+    let connexion;
+
+    try {
+        // Le serveur récupère le vrai montant et le vrai prix
+        // depuis MySQL. Il ne fait pas confiance au montant du navigateur.
+        const [lignesOffre] = await pool.execute(
+            `SELECT
+                o.id AS offre_id,
+                o.code AS code_offre,
+                o.montant_operateur,
+                o.prix_vente_fc,
+                r.id AS reseau_id,
+                r.code AS code_reseau,
+                t.id AS type_offre_id,
+                t.code AS code_type
+             FROM offres o
+             INNER JOIN reseaux r ON r.id = o.reseau_id
+             INNER JOIN types_offres t ON t.id = o.type_offre_id
+             WHERE o.code = ?
+               AND r.code = ?
+               AND t.code = ?
+               AND o.actif = TRUE
+               AND r.actif = TRUE
+               AND t.actif = TRUE
+             LIMIT 1`,
+            [String(offerId), String(network), String(type)]
+        );
+
+        if (lignesOffre.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Cette offre n'existe pas ou n'est plus disponible."
+            });
+        }
+
+        const offre = lignesOffre[0];
+        const montantOperateur = Number(offre.montant_operateur);
+        const prixVente = Number(offre.prix_vente_fc);
+
+        // Vérifier la configuration USSD avant d'enregistrer la commande.
+        // La chaîne produite n'est jamais enregistrée dans MySQL ni journalisée.
+        try {
+            construireUSSD(
+                offre.code_reseau,
+                offre.code_type,
+                telephone,
+                montantOperateur
+            );
+        } catch (error) {
+            return res.status(501).json({
+                success: false,
+                message: error.message
+            });
+        }
+
+        const referencePublique = crypto.randomUUID();
+connexion = await pool.getConnection();
+await connexion.beginTransaction();
+
+// Sérialiser les commandes et les souscriptions de ce même compte.
+await connexion.execute(
+    "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
+    [req.utilisateur.id]
+);
+
+const abonnementActif = await abonnementService.obtenirAbonnementActif(
+    connexion,
+    req.utilisateur.id,
+    true
+);
+
+let modeAchat = "vente_unique";
+let abonnementId = null;
+
+if (abonnementActif) {
+    // Une formule active autorise les achats répétés jusqu'à date_fin.
+    modeAchat = "abonnement";
+    abonnementId = Number(abonnementActif.id);
+} else {
+    // Sans formule active : une même offre ne peut être achetée qu'une fois
+    // par jour civil de Kinshasa. Les commandes échouées ne consomment pas
+    // le droit quotidien ; les commandes en attente/en cours le réservent.
+    const dejaAchetee = await abonnementService.achatUniqueDejaEffectue(
+        connexion,
+        req.utilisateur.id,
+        offre.offre_id
+    );
+
+    if (dejaAchetee) {
+        await connexion.rollback();
+        return res.status(409).json({
+            success: false,
+            code: "OFFRE_DEJA_ACHETEE_AUJOURDHUI",
+            message: "Vous avez déjà acheté cette offre aujourd'hui. Sans abonnement, une même offre est limitée à un achat par jour. Pour effectuer plusieurs achats le même jour, une formule PEPELE ou SELEKELE doit être active après confirmation du paiement."
+        });
+    }
+}
+
+const [resultatInsertion] = await connexion.execute(
+    `INSERT INTO commandes (
+        reference_publique,
+        utilisateur_id,
+        beneficiaire_id,
+        telephone_destinataire,
+        reseau_id,
+        offre_id,
+        code_offre_enregistre,
+        type_offre_id,
+        montant_operateur,
+        prix_vente_fc,
+        mode_achat,
+        abonnement_id,
+        statut
+    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'en_attente')`,
+    [
+        referencePublique,
+        req.utilisateur.id,
+        telephone,
+        offre.reseau_id,
+        offre.offre_id,
+        offre.code_offre,
+        offre.type_offre_id,
+        montantOperateur,
+        prixVente,
+        modeAchat,
+        abonnementId
+    ]
+);
+
+        const commandeId = resultatInsertion.insertId;
+
+        await connexion.execute(
+            `INSERT INTO taches_thor (commande_id, statut)
+             VALUES (?, 'en_attente')`,
+            [commandeId]
+        );
+
+        await connexion.execute(
+            `INSERT INTO evenements_commandes (
+                commande_id,
+                acteur,
+                ancien_statut,
+                nouveau_statut,
+                message
+            ) VALUES (?, 'api', NULL, 'en_attente', ?)`,
+            [commandeId, "Commande créée et enregistrée dans la base de données."]
+        );
+
+        await connexion.commit();
+
+        console.log(
+            `[COMMANDE] #${commandeId} enregistrée — ${offre.code_reseau} / ` +
+            `${offre.code_type} / offre ${offre.code_offre}.`
+        );
+
+        return res.status(201).json({
+            success: true,
+            message: "Commande enregistrée avec succès.",
+            order: {
+                id: Number(commandeId),
+                publicId: referencePublique,
+                status: "pending"
+            }
+        });
+
+    } catch (error) {
+        if (connexion) {
+            await connexion.rollback();
+        }
+
+        console.error("[ERREUR] POST /api/orders :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Erreur interne lors de l'enregistrement de la commande."
+        });
+
+    } finally {
+        if (connexion) connexion.release();
+    }
+});
+
+// =====================================================
+// 9. GET /api/orders
+// Historique technique des commandes (sans données USSD).
+// =====================================================
+
+app.get("/api/orders", exigerAuthentification, async (req, res) => {
+    try {
+        const [lignes] = await pool.execute(
+            `${REQUETE_COMMANDE}
+             WHERE c.utilisateur_id = ?
+             ORDER BY c.date_creation DESC
+             LIMIT 200`,
+            [req.utilisateur.id]
+        );
+
+        return res.json({
+            success: true,
+            count: lignes.length,
+            orders: lignes.map(presenterCommande)
+        });
+
+    } catch (error) {
+        console.error("[MYSQL] GET /api/orders :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de consulter les commandes."
+        });
+    }
+});
+
+// =====================================================
+// 10. GET /api/thor/orders
+// Thor récupère les tâches en attente et les réserve.
+// =====================================================
+
+app.get("/api/thor/orders", exigerThor, async (req, res) => {
+    let connexion;
+
+    try {
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
+
+        const [lignes] = await connexion.query(
+            `SELECT
+                c.id,
+                c.telephone_destinataire,
+                c.montant_operateur,
+                c.code_offre_enregistre,
+                r.code AS code_reseau,
+                t.code AS code_type
+             FROM commandes c
+             INNER JOIN taches_thor tt ON tt.commande_id = c.id
+             INNER JOIN reseaux r ON r.id = c.reseau_id
+             INNER JOIN types_offres t ON t.id = c.type_offre_id
+             WHERE c.statut = 'en_attente'
+               AND tt.statut = 'en_attente'
+             ORDER BY c.date_creation ASC
+             LIMIT 25
+             FOR UPDATE`
+        );
+
+        const commandesThor = [];
+
+        for (const ligne of lignes) {
+            let ussd;
+
+            try {
+                ussd = construireUSSD(
+                    ligne.code_reseau,
+                    ligne.code_type,
+                    ligne.telephone_destinataire,
+                    Number(ligne.montant_operateur)
+                );
+            } catch (error) {
+                // Une commande devenue inexécutable est marquée en échec.
+                await connexion.execute(
+                    `UPDATE commandes
+                     SET statut = 'echouee',
+                         message_resultat = ?,
+                         date_completion = NOW()
+                     WHERE id = ?`,
+                    [error.message, ligne.id]
+                );
+                await connexion.execute(
+                    `UPDATE taches_thor
+                     SET statut = 'echouee',
+                         dernier_message = ?,
+                         date_execution = NOW()
+                     WHERE commande_id = ?`,
+                    [error.message, ligne.id]
+                );
+                await connexion.execute(
+                    `INSERT INTO evenements_commandes
+                     (commande_id, acteur, ancien_statut, nouveau_statut, message)
+                     VALUES (?, 'thor', 'en_attente', 'echouee', ?)`,
+                    [ligne.id, error.message]
+                );
+                continue;
+            }
+
+            await connexion.execute(
+                `UPDATE commandes
+                 SET statut = 'en_cours'
+                 WHERE id = ? AND statut = 'en_attente'`,
+                [ligne.id]
+            );
+
+            await connexion.execute(
+                `UPDATE taches_thor
+                 SET statut = 'prise_en_charge',
+                     nombre_tentatives = nombre_tentatives + 1,
+                     date_reception = NOW()
+                 WHERE commande_id = ? AND statut = 'en_attente'`,
+                [ligne.id]
+            );
+
+            await connexion.execute(
+                `INSERT INTO evenements_commandes
+                 (commande_id, acteur, ancien_statut, nouveau_statut, message)
+                 VALUES (?, 'thor', 'en_attente', 'en_cours', ?)`,
+                [ligne.id, "Commande prise en charge par Thor."]
+            );
+
+            commandesThor.push({
+                id: Number(ligne.id),
+                phone: ligne.telephone_destinataire,
+                amount: Number(ligne.montant_operateur),
+                network: ligne.code_reseau,
+                offerId: ligne.code_offre_enregistre,
+                type: ligne.code_type,
+                ussd,
+                status: "processing"
+            });
+        }
+
+        await connexion.commit();
+
+        console.log(`[THOR] ${commandesThor.length} commande(s) transmise(s).`);
+
+        return res.json({
+            success: true,
+            count: commandesThor.length,
+            orders: commandesThor
+        });
+
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+        console.error("[THOR] GET /api/thor/orders :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de récupérer les commandes pour Thor."
+        });
+
+    } finally {
+        if (connexion) connexion.release();
+    }
+});
+
+// =====================================================
+// 11. POST /api/thor/result
+// Enregistrer le résultat renvoyé par Thor.
+// =====================================================
+
+app.post("/api/thor/result", exigerThor, async (req, res) => {
+    const { orderId, success, message } = req.body;
+
+    if (!orderId || !Number.isInteger(Number(orderId))) {
+        return res.status(400).json({
+            success: false,
+            message: "orderId obligatoire et doit être numérique."
+        });
+    }
+
+    if (typeof success !== "boolean") {
+        return res.status(400).json({
+            success: false,
+            message: "Le résultat success doit être un booléen."
+        });
+    }
+
+    let connexion;
+
+    try {
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
+
+        const [commandes] = await connexion.execute(
+            `SELECT id, statut
+             FROM commandes
+             WHERE id = ?
+             FOR UPDATE`,
+            [Number(orderId)]
+        );
+
+        if (commandes.length === 0) {
+            await connexion.rollback();
+            return res.status(404).json({
+                success: false,
+                message: "Commande introuvable."
+            });
+        }
+
+        const commande = commandes[0];
+
+        // Rendre le retour Thor idempotent : un résultat final déjà reçu
+        // ne doit pas être remplacé par un second envoi tardif.
+        if (["terminee", "echouee"].includes(commande.statut)) {
+            await connexion.commit();
+            return res.json({
+                success: true,
+                message: "Cette commande possède déjà un résultat final.",
+                orderId: Number(orderId),
+                status: STATUTS_API[commande.statut]
+            });
+        }
+
+        const nouveauStatut = success ? "terminee" : "echouee";
+        const messageResultat = String(message || "").slice(0, 5000) || null;
+
+        await connexion.execute(
+            `UPDATE commandes
+             SET statut = ?,
+                 message_resultat = ?,
+                 date_completion = NOW()
+             WHERE id = ?`,
+            [nouveauStatut, messageResultat, Number(orderId)]
+        );
+
+        await connexion.execute(
+            `UPDATE taches_thor
+             SET statut = ?,
+                 dernier_message = ?,
+                 date_execution = NOW()
+             WHERE commande_id = ?`,
+            [nouveauStatut, messageResultat, Number(orderId)]
+        );
+
+        await connexion.execute(
+            `INSERT INTO evenements_commandes
+             (commande_id, acteur, ancien_statut, nouveau_statut, message)
+             VALUES (?, 'thor', ?, ?, ?)`,
+            [
+                Number(orderId),
+                commande.statut,
+                nouveauStatut,
+                messageResultat || (success ? "Recharge réussie." : "Recharge échouée.")
+            ]
+        );
+
+        await connexion.commit();
+
+        console.log(
+            `[THOR] Commande #${orderId} : ${success ? "SUCCÈS" : "ÉCHEC"}.`
+        );
+
+        return res.json({
+            success: true,
+            message: "Résultat Thor enregistré.",
+            orderId: Number(orderId),
+            status: STATUTS_API[nouveauStatut]
+        });
+
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+        console.error("[THOR] POST /api/thor/result :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible d'enregistrer le résultat Thor."
+        });
+
+    } finally {
+        if (connexion) connexion.release();
+    }
+});
+
+// =====================================================
+// 12. GET /api/orders/:id
+// Consulter une commande précise.
+// =====================================================
+
+app.get("/api/orders/:id", exigerAuthentification, async (req, res) => {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: "Identifiant de commande invalide."
+        });
+    }
+
+    try {
+        const [lignes] = await pool.execute(
+            `${REQUETE_COMMANDE} WHERE c.id = ? AND c.utilisateur_id = ? LIMIT 1`,
+            [id, req.utilisateur.id]
+        );
+
+        if (lignes.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Commande introuvable."
+            });
+        }
+
+        return res.json({
+            success: true,
+            order: presenterCommande(lignes[0])
+        });
+
+    } catch (error) {
+        console.error("[MYSQL] GET /api/orders/:id :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible de consulter cette commande."
+        });
+    }
+});
+
+// =====================================================
+// 13. ROUTE DE TEST DU SERVEUR ET DE MYSQL
+// =====================================================
+
+app.get("/api/health", async (req, res) => {
+    try {
+        await pool.query("SELECT 1");
+        return res.json({
+            success: true,
+            service: "CLIC Backend API",
+            status: "online",
+            database: "connected"
+        });
+    } catch (error) {
+        return res.status(503).json({
+            success: false,
+            service: "CLIC Backend API",
+            status: "online",
+            database: "disconnected"
+        });
+    }
+});
+
+// =====================================================
+// 14. DÉMARRAGE DU SERVEUR
+// =====================================================
+
+async function initialiserTablePreferences() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS preferences_utilisateurs (
+            utilisateur_id BIGINT UNSIGNED NOT NULL,
+            notifications_confirmation BOOLEAN NOT NULL DEFAULT TRUE,
+            notifications_echecs BOOLEAN NOT NULL DEFAULT TRUE,
+            notifications_commerciales BOOLEAN NOT NULL DEFAULT FALSE,
+            date_creation DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            date_mise_a_jour DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (utilisateur_id),
+            CONSTRAINT fk_preferences_utilisateurs_utilisateur
+                FOREIGN KEY (utilisateur_id)
+                REFERENCES utilisateurs (id)
+                ON UPDATE CASCADE
+                ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+
+    console.log("[MYSQL] Table preferences_utilisateurs vérifiée.");
+}
+
+async function demarrerServeur() {
+    try {
+        await pool.query("SELECT 1");
+        console.log("[MYSQL] Connexion à la base clic réussie.");
+
+        await initialiserTablePreferences();
+        await abonnementService.initialiserTables();
+        await initialiserCatalogue();
+        await initialiserOptGateway();
+
+        app.listen(PORT, () => {
+            console.log(`
+=========================================`);
+            console.log(` CLIC BACKEND API`);
+            console.log(`=========================================`);
+            console.log(`Serveur : http://localhost:${PORT}`);
+            console.log("API :");
+            console.log("GET  /api/auth/google/config");
+            console.log("GET  /api/auth/google/nonce");
+            console.log("POST /api/auth/google");
+            console.log("GET  /api/auth/me");
+            console.log("POST /api/auth/logout");
+            console.log("PATCH /api/profile");
+            console.log("GET/POST /api/beneficiaries");
+            console.log("PUT/DELETE /api/beneficiaries/:id");
+            console.log("GET/PATCH /api/preferences");
+            console.log("GET /api/auth/sessions");
+            console.log("DELETE /api/auth/sessions/:id");
+            console.log("GET  /api/offers");
+            console.log("POST /api/orders (session requise)");
+            console.log("GET  /api/orders");
+            console.log("GET  /api/thor/orders");
+            console.log("POST /api/thor/result");
+            console.log("GET  /api/orders/:id");
+            console.log("GET  /api/health");
+            console.log("=========================================\n");
+        });
+
+    } catch (error) {
+        console.error("[DÉMARRAGE] Impossible de démarrer CLIC :", error.message);
+        process.exit(1);
+    }
+}
+
+demarrerServeur();
