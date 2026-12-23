@@ -243,31 +243,45 @@ let OPTGatewaySDK = null;
 let optgateway = null;
 
 async function initialiserOptGateway() {
+    const cleAPI = String(process.env.OPTGATEWAY_KEY || "").trim();
+    const secretWebhook = String(
+        process.env.OPTGATEWAY_WEBHOOK_SECRET || ""
+    ).trim();
 
-    if (!process.env.OPTGATEWAY_KEY) {
-        throw new Error(
-            "OPTGATEWAY_KEY est absent du fichier .env."
+    // OPTgateway est un service externe : son absence ne doit pas empêcher
+    // l'API CLIC et les fonctions liées à TiDB de démarrer.
+    if (!cleAPI || !secretWebhook) {
+        optgateway = null;
+        console.warn(
+            "[OPTGATEWAY] SDK non initialisé : OPTGATEWAY_KEY et/ou " +
+            "OPTGATEWAY_WEBHOOK_SECRET sont absents de l'environnement Vercel. " +
+            "Les paiements OPTgateway restent indisponibles."
         );
+        return false;
     }
 
-    if (!process.env.OPTGATEWAY_WEBHOOK_SECRET) {
-        throw new Error(
-            "OPTGATEWAY_WEBHOOK_SECRET est absent du fichier .env."
-        );
-    }
+    try {
+        const sdk = await import("@enywork/optgateway");
+        OPTGatewaySDK = sdk.default;
 
-    const sdk = await import("@enywork/optgateway");
-
-    OPTGatewaySDK = sdk.default;
-
-    optgateway = new OPTGatewaySDK(
-        process.env.OPTGATEWAY_KEY,
-        {
-            baseUrl: "https://pay.optgateway.com"
+        if (typeof OPTGatewaySDK !== "function") {
+            throw new Error("Export du constructeur OPTgateway introuvable.");
         }
-    );
 
-    console.log("[OPTGATEWAY] SDK initialisé.");
+        optgateway = new OPTGatewaySDK(cleAPI, {
+            baseUrl: "https://pay.optgateway.com"
+        });
+
+        console.log("[OPTGATEWAY] SDK initialisé.");
+        return true;
+    } catch (error) {
+        optgateway = null;
+        console.error(
+            "[OPTGATEWAY] Initialisation impossible :",
+            error.message
+        );
+        return false;
+    }
 }
 
 // =====================================================
@@ -421,6 +435,69 @@ const abonnementService = creerModuleAbonnements({
     pool,
     exigerAuthentification,
     verifierOrigineNavigateur
+});
+
+// =====================================================
+// INITIALISATION UNIQUE DE L'APPLICATION
+// =====================================================
+// Sur Vercel, l'initialisation SQL est exécutée pendant la première
+// requête de l'instance, et non pendant le chargement du module.
+// Cela évite les libérations de connexions hors du contexte requête.
+
+let initialisationPromise = null;
+
+async function initialiserApplication() {
+    if (!initialisationPromise) {
+        initialisationPromise = (async () => {
+            await pool.query("SELECT 1");
+            console.log("[MYSQL] Connexion à la base clic réussie.");
+
+            // En développement local, on conserve la création/mise à jour
+            // automatique des tables et du catalogue.
+            // En production, le schéma a déjà été migré : ne pas lancer des
+            // CREATE/ALTER/INSERT à chaque nouvelle instance serverless.
+            if (!EST_PRODUCTION) {
+                await initialiserTablePreferences();
+                await abonnementService.initialiserTables();
+                await initialiserCatalogue();
+            } else {
+                console.log(
+                    "[MYSQL] Schéma de production déjà préparé : migrations ignorées au démarrage."
+                );
+            }
+
+            await initialiserOptGateway();
+
+            console.log("[CLIC] Initialisation de l'application terminée.");
+        })().catch(error => {
+            // Autoriser une nouvelle tentative si la base est temporairement
+            // indisponible pendant le premier appel.
+            initialisationPromise = null;
+            throw error;
+        });
+    }
+
+    return initialisationPromise;
+}
+
+// Ce middleware doit rester AVANT toutes les routes API.
+app.use((req, res, next) => {
+    initialiserApplication()
+        .then(() => next())
+        .catch(error => {
+            console.error(
+                "[INITIALISATION] Service temporairement indisponible :",
+                error.message
+            );
+
+            if (!res.headersSent) {
+                return res.status(503).json({
+                    success: false,
+                    service: "CLIC Backend API",
+                    message: "Le service CLIC est temporairement indisponible. Réessayez dans quelques instants."
+                });
+            }
+        });
 });
 
 // Informations publiques nécessaires au bouton Google Identity Services.
@@ -2239,7 +2316,7 @@ app.get("/api/health", async (req, res) => {
 });
 
 // =====================================================
-// 14. DÉMARRAGE DU SERVEUR
+// 14. INITIALISATION SQL ET DÉMARRAGE
 // =====================================================
 
 async function initialiserTablePreferences() {
@@ -2264,48 +2341,51 @@ async function initialiserTablePreferences() {
     console.log("[MYSQL] Table preferences_utilisateurs vérifiée.");
 }
 
-async function demarrerServeur() {
-    try {
-        await pool.query("SELECT 1");
-        console.log("[MYSQL] Connexion à la base clic réussie.");
-
-        await initialiserTablePreferences();
-        await abonnementService.initialiserTables();
-        await initialiserCatalogue();
-        await initialiserOptGateway();
-
-        app.listen(PORT, () => {
-            console.log(`
-=========================================`);
-            console.log(` CLIC BACKEND API`);
-            console.log(`=========================================`);
-            console.log(`Serveur : http://localhost:${PORT}`);
-            console.log("API :");
-            console.log("GET  /api/auth/google/config");
-            console.log("GET  /api/auth/google/nonce");
-            console.log("POST /api/auth/google");
-            console.log("GET  /api/auth/me");
-            console.log("POST /api/auth/logout");
-            console.log("PATCH /api/profile");
-            console.log("GET/POST /api/beneficiaries");
-            console.log("PUT/DELETE /api/beneficiaries/:id");
-            console.log("GET/PATCH /api/preferences");
-            console.log("GET /api/auth/sessions");
-            console.log("DELETE /api/auth/sessions/:id");
-            console.log("GET  /api/offers");
-            console.log("POST /api/orders (session requise)");
-            console.log("GET  /api/orders");
-            console.log("GET  /api/thor/orders");
-            console.log("POST /api/thor/result");
-            console.log("GET  /api/orders/:id");
-            console.log("GET  /api/health");
-            console.log("=========================================\n");
-        });
-
-    } catch (error) {
-        console.error("[DÉMARRAGE] Impossible de démarrer CLIC :", error.message);
-        process.exit(1);
-    }
+function afficherRoutesDemarrage() {
+    console.log("\n=========================================");
+    console.log(" CLIC BACKEND API");
+    console.log("=========================================");
+    console.log("GET  /api/auth/google/config");
+    console.log("GET  /api/auth/google/nonce");
+    console.log("POST /api/auth/google");
+    console.log("GET  /api/auth/me");
+    console.log("POST /api/auth/logout");
+    console.log("PATCH /api/profile");
+    console.log("GET/POST /api/beneficiaries");
+    console.log("PUT/DELETE /api/beneficiaries/:id");
+    console.log("GET/PATCH /api/preferences");
+    console.log("GET /api/auth/sessions");
+    console.log("DELETE /api/auth/sessions/:id");
+    console.log("GET  /api/offers");
+    console.log("POST /api/orders (session requise)");
+    console.log("GET  /api/orders");
+    console.log("GET  /api/thor/orders");
+    console.log("POST /api/thor/result");
+    console.log("GET  /api/orders/:id");
+    console.log("GET  /api/health");
+    console.log("=========================================\n");
 }
 
-demarrerServeur();
+if (EST_VERCEL) {
+    // Vercel détecte server.js et exécute l'application Express comme
+    // une fonction HTTP. Ne pas ouvrir un listener persistant ici.
+    module.exports = app;
+    console.log("[VERCEL] Application Express exportée comme fonction HTTP.");
+} else {
+    // En développement local, on conserve le serveur HTTP classique.
+    initialiserApplication()
+        .then(() => {
+            app.listen(PORT, () => {
+                console.log(`[LOCAL] Serveur CLIC disponible sur http://localhost:${PORT}`);
+                afficherRoutesDemarrage();
+            });
+        })
+        .catch(async error => {
+            console.error(
+                "[DÉMARRAGE] Impossible de démarrer CLIC :",
+                error.message
+            );
+            await mysqlPool.end().catch(() => {});
+            process.exitCode = 1;
+        });
+}
