@@ -1,4 +1,3 @@
-//BACKEND ET REGLES
 "use strict";
 
 const crypto = require("crypto");
@@ -30,10 +29,136 @@ function creerModuleAbonnements({
     app,
     pool,
     exigerAuthentification,
-    verifierOrigineNavigateur
+    verifierOrigineNavigateur,
+    getOptgateway
 }) {
-    if (!app || !pool || !exigerAuthentification || !verifierOrigineNavigateur) {
+    if (
+        !app ||
+        !pool ||
+        !exigerAuthentification ||
+        !verifierOrigineNavigateur ||
+        typeof getOptgateway !== "function"
+    ) {
         throw new Error("Configuration incomplète du module d'abonnements CLIC.");
+    }
+
+    function obtenirConfigurationCheckout(formule) {
+        const client = getOptgateway();
+        if (!client || typeof client.checkout?.sessions?.create !== "function") {
+            return {
+                erreur: "Le service de paiement OPTgateway n'est pas initialisé. Vérifiez OPTGATEWAY_KEY et le chargement du SDK sur Vercel."
+            };
+        }
+
+        const urlRetourBrute = String(
+            process.env.OPTGATEWAY_RETURN_URL ||
+            String(process.env.FRONTEND_ORIGINS || "").split(",")[0] ||
+            ""
+        ).trim();
+
+        let urlRetour;
+        try {
+            urlRetour = new URL(urlRetourBrute);
+        } catch (_) {
+            return {
+                erreur: "OPTGATEWAY_RETURN_URL doit contenir une URL absolue valide vers le frontend CLIC."
+            };
+        }
+
+        const estProduction =
+            process.env.NODE_ENV === "production" ||
+            process.env.VERCEL_ENV === "production";
+
+        if (
+            !["https:", "http:"].includes(urlRetour.protocol) ||
+            (estProduction && urlRetour.protocol !== "https:")
+        ) {
+            return {
+                erreur: "L'URL de retour OPTgateway doit utiliser HTTPS en production."
+            };
+        }
+
+        const methodesAutorisees = new Set([
+            "illicocash",
+            "mobile_money",
+            "card",
+            "pepele"
+        ]);
+        const methodesConfigurees = String(process.env.OPTGATEWAY_METHODS || "")
+            .split(",")
+            .map(item => item.trim().toLowerCase())
+            .filter(Boolean);
+
+        if (
+            methodesConfigurees.length === 0 ||
+            methodesConfigurees.some(item => !methodesAutorisees.has(item))
+        ) {
+            return {
+                erreur: "Configurez OPTGATEWAY_METHODS avec les moyens réellement actifs sur votre compte (illicocash, mobile_money, card, pepele)."
+            };
+        }
+
+        // OPTgateway fixe un minimum de 1 000 CDF pour illicocash,
+        // mobile_money et card. Sous ce seuil, seul pepele est proposé.
+        const methodesPourMontant = Number(formule.prixFC) < 1000
+            ? methodesConfigurees.filter(item => item === "pepele")
+            : methodesConfigurees;
+
+        if (methodesPourMontant.length === 0) {
+            return {
+                erreur: `${formule.nom} coûte ${formule.prixFC} CDF. OPTgateway exige au moins 1 000 CDF pour illicocash, mobile money et carte. Activez pepele pour ce montant ou augmentez le prix de cette formule.`,
+                code: "MONTANT_SOUS_MINIMUM_OPTGATEWAY"
+            };
+        }
+
+        const urlAnnulationBrute = String(process.env.OPTGATEWAY_CANCEL_URL || "").trim();
+        let urlAnnulation = null;
+        if (urlAnnulationBrute) {
+            try {
+                urlAnnulation = new URL(urlAnnulationBrute);
+            } catch (_) {
+                return { erreur: "OPTGATEWAY_CANCEL_URL doit être une URL absolue valide." };
+            }
+            if (
+                !["https:", "http:"].includes(urlAnnulation.protocol) ||
+                (estProduction && urlAnnulation.protocol !== "https:")
+            ) {
+                return { erreur: "OPTGATEWAY_CANCEL_URL doit utiliser HTTPS en production." };
+            }
+        }
+
+        return {
+            client,
+            returnUrl: urlRetour.toString(),
+            cancelUrl: urlAnnulation ? urlAnnulation.toString() : null,
+            methods: methodesPourMontant
+        };
+    }
+
+    async function marquerDemandePaiementEchouee(abonnementId, referencePaiement) {
+        let connexion;
+        try {
+            connexion = await pool.getConnection();
+            await connexion.beginTransaction();
+            await connexion.execute(
+                `UPDATE paiements_abonnements
+                 SET fournisseur = 'optgateway', statut = 'echoue'
+                 WHERE reference_interne = ? AND statut = 'en_attente'`,
+                [referencePaiement]
+            );
+            await connexion.execute(
+                `UPDATE abonnements_utilisateurs
+                 SET statut = 'paiement_echoue'
+                 WHERE id = ? AND statut = 'en_attente_paiement'`,
+                [abonnementId]
+            );
+            await connexion.commit();
+        } catch (error) {
+            if (connexion) await connexion.rollback();
+            console.error("[ABONNEMENTS] Impossible de clôturer la demande après échec OPTgateway :", error.message);
+        } finally {
+            if (connexion) connexion.release();
+        }
     }
 
     function presenterAbonnement(ligne) {
@@ -327,7 +452,24 @@ function creerModuleAbonnements({
                 });
             }
 
+            // Vérifier la disponibilité de la clé, du SDK, des moyens actifs
+            // et de l'URL de retour AVANT de créer une demande en base.
+            const configurationCheckout = obtenirConfigurationCheckout(formule);
+            if (configurationCheckout.erreur) {
+                const code = configurationCheckout.code || "OPTGATEWAY_NOT_CONFIGURED";
+                console.error("[ABONNEMENTS] Checkout indisponible :", configurationCheckout.erreur);
+                return res.status(code === "MONTANT_SOUS_MINIMUM_OPTGATEWAY" ? 422 : 503).json({
+                    success: false,
+                    code,
+                    message: configurationCheckout.erreur
+                });
+            }
+
             let connexion;
+            let abonnementId = null;
+            let referencePublique = null;
+            let referencePaiement = null;
+
             try {
                 connexion = await pool.getConnection();
                 await connexion.beginTransaction();
@@ -369,12 +511,12 @@ function creerModuleAbonnements({
                     return res.status(409).json({
                         success: false,
                         code: "SOUSCRIPTION_EN_ATTENTE",
-                        message: "Vous avez déjà une demande de souscription en attente de paiement. Consultez ou annulez cette demande avant d'en créer une autre."
+                        message: "Vous avez déjà une demande de souscription en attente. Terminez le paiement ou annulez cette demande avant d'en créer une autre."
                     });
                 }
 
-                const referencePublique = crypto.randomUUID();
-                const referencePaiement = crypto.randomUUID();
+                referencePublique = crypto.randomUUID();
+                referencePaiement = crypto.randomUUID();
 
                 const [creation] = await connexion.execute(
                     `INSERT INTO abonnements_utilisateurs (
@@ -389,21 +531,83 @@ function creerModuleAbonnements({
                         formule.dureeJours
                     ]
                 );
+                abonnementId = Number(creation.insertId);
 
                 await connexion.execute(
                     `INSERT INTO paiements_abonnements (
                         abonnement_id, reference_interne, montant_fc, statut
                      ) VALUES (?, ?, ?, 'en_attente')`,
-                    [creation.insertId, referencePaiement, formule.prixFC]
+                    [abonnementId, referencePaiement, formule.prixFC]
                 );
 
+                // Le commit doit précéder l'appel réseau : le webhook peut arriver
+                // très rapidement après la création de la session.
                 await connexion.commit();
+                connexion.release();
+                connexion = null;
+
+            } catch (error) {
+                if (connexion) await connexion.rollback();
+                console.error("[ABONNEMENTS] Création de la demande impossible :", error.message);
+                return res.status(500).json({
+                    success: false,
+                    message: "Impossible d'enregistrer votre demande de souscription."
+                });
+            } finally {
+                if (connexion) connexion.release();
+            }
+
+            // Créer la page de paiement hébergée OPTgateway après le commit SQL.
+            try {
+                const donneesSession = {
+                    amount: String(formule.prixFC),
+                    currency: "CDF",
+                    reference: referencePaiement,
+                    description: `Abonnement CLIC ${formule.nom}`,
+                    methods: configurationCheckout.methods,
+                    return_url: configurationCheckout.returnUrl,
+                    metadata: {
+                        application: "CLIC",
+                        type: "subscription",
+                        subscription_id: String(abonnementId),
+                        subscription_reference: referencePublique
+                    }
+                };
+
+                if (configurationCheckout.cancelUrl) {
+                    donneesSession.cancel_url = configurationCheckout.cancelUrl;
+                }
+
+                const session = await configurationCheckout.client.checkout.sessions.create(
+                    donneesSession
+                );
+
+                const checkoutUrl = String(session?.url || "").trim();
+                const sessionId = String(session?.id || "").trim();
+
+                if (!checkoutUrl || !sessionId) {
+                    throw new Error("OPTgateway n'a pas retourné l'identifiant et l'URL de la session de paiement.");
+                }
+
+                let urlSession;
+                try {
+                    urlSession = new URL(checkoutUrl);
+                } catch (_) {
+                    throw new Error("OPTgateway a retourné une URL de paiement invalide.");
+                }
+                if (urlSession.protocol !== "https:") {
+                    throw new Error("L'URL de paiement OPTgateway doit être sécurisée (HTTPS).");
+                }
+
+                console.log(
+                    `[ABONNEMENTS] Session OPTgateway créée pour l'abonnement #${abonnementId}.`
+                );
 
                 return res.status(201).json({
                     success: true,
-                    message: "Demande de souscription enregistrée. Le paiement en ligne n'est pas encore raccordé ; votre abonnement reste inactif.",
+                    message: "Votre demande est enregistrée. Vous allez être redirigé vers la page sécurisée OPTgateway.",
                     subscription: {
-                        id: Number(creation.insertId),
+                        id: abonnementId,
                         reference: referencePublique,
                         formuleCode: formule.code,
                         formuleNom: formule.nom,
@@ -417,24 +621,35 @@ function creerModuleAbonnements({
                         referenceInterne: referencePaiement,
                         montantFC: formule.prixFC,
                         statut: "en_attente",
-                        fournisseur: null,
-                        pretPourPaiementEnLigne: false
+                        fournisseur: "optgateway",
+                        sessionId,
+                        checkoutUrl,
+                        pretPourPaiementEnLigne: true
                     }
                 });
 
             } catch (error) {
-                if (connexion) await connexion.rollback();
-                console.error("[ABONNEMENTS] Création impossible :", error.message);
-                return res.status(500).json({
+                console.error(
+                    "[ABONNEMENTS] Création de session OPTgateway impossible :",
+                    error.message
+                );
+                await marquerDemandePaiementEchouee(abonnementId, referencePaiement);
+
+                const messageFournisseur = String(
+                    error?.response?.data?.error?.message ||
+                    error?.response?.data?.message ||
+                    error.message ||
+                    "Erreur inconnue"
+                );
+
+                return res.status(502).json({
                     success: false,
-                    message: "Impossible d'enregistrer votre demande de souscription."
+                    code: "OPTGATEWAY_CHECKOUT_FAILED",
+                    message: `OPTgateway n'a pas pu créer la session de paiement : ${messageFournisseur}`
                 });
-            } finally {
-                if (connexion) connexion.release();
             }
         }
     );
-
     app.post(
         "/api/subscriptions/:id/cancel",
         verifierOrigineNavigateur,

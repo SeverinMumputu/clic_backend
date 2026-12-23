@@ -261,6 +261,11 @@ let optgateway = null;
 async function initialiserOptGateway() {
     const cleAPI = String(process.env.OPTGATEWAY_KEY || "").trim();
 
+    console.log(
+        `[OPTGATEWAY CONFIG] clé API présente : ${Boolean(cleAPI)} ; ` +
+        `secret webhook présent : ${Boolean(String(process.env.OPTGATEWAY_WEBHOOK_SECRET || "").trim())}.`
+    );
+
     // La clé API sert aux paiements sortants (création de session).
     // La réception des webhooks utilise séparément OPTGATEWAY_WEBHOOK_SECRET
     // et une vérification HMAC native : elle ne dépend pas du SDK.
@@ -451,7 +456,10 @@ const abonnementService = creerModuleAbonnements({
     app,
     pool,
     exigerAuthentification,
-    verifierOrigineNavigateur
+    verifierOrigineNavigateur,
+    // Getter indispensable : optgateway est initialisé de façon asynchrone
+    // après la création du module. Passer directement la variable capturerait null.
+    getOptgateway: () => optgateway
 });
 
 // =====================================================
