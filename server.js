@@ -1,6 +1,5 @@
 const express = require("express");
-const cors = require("cors");
-const mysql = require("mysql2/promise");
+const mysql = require("mysql2");
 const crypto = require("crypto");
 const { OAuth2Client } = require("google-auth-library");
 require("dotenv").config();
@@ -75,6 +74,7 @@ const pool = mysql.createPool({
 });*/
 
 
+
 // =====================================================
 // CONFIGURATION MYSQL — LOCAL ET PRODUCTION
 // =====================================================
@@ -85,23 +85,29 @@ const EST_PRODUCTION =
     process.env.NODE_ENV === "production" ||
     process.env.VERCEL_ENV === "production";
 
-// Configuration de l'hôte
+// Hôte de la base de données
 const DB_HOST = String(
     process.env.DB_HOST ||
     (EST_PRODUCTION ? "" : "127.0.0.1")
 ).trim();
 
-// Configuration du port
+// Port MySQL / TiDB
 const DB_PORT = Number(
     process.env.DB_PORT || (EST_PRODUCTION ? 4000 : 3306)
 );
 
-// Configuration SSL
+// Activation TLS
 const DB_SSL = String(
     process.env.DB_SSL || "false"
 ).toLowerCase() === "true";
 
-// Vérification des paramètres obligatoires en production
+// Nombre maximal de connexions par instance
+const DB_CONNECTION_LIMIT = Number(
+    process.env.DB_CONNECTION_LIMIT ||
+    (EST_VERCEL ? 3 : 10)
+);
+
+// Vérification de la configuration
 if (EST_PRODUCTION) {
 
     const variablesObligatoires = [
@@ -125,23 +131,36 @@ if (EST_PRODUCTION) {
         ["localhost", "127.0.0.1", "::1"].includes(DB_HOST.toLowerCase())
     ) {
         throw new Error(
-            "[MYSQL] Une base distante est obligatoire en production. localhost est interdit."
+            "[MYSQL] Une base distante est obligatoire en production."
         );
     }
 
     if (!DB_SSL) {
         throw new Error(
-            "[MYSQL] SSL doit être activé pour la connexion distante en production."
+            "[MYSQL] La connexion TLS doit être activée en production."
         );
     }
 }
 
 if (!Number.isInteger(DB_PORT) || DB_PORT <= 0 || DB_PORT > 65535) {
-    throw new Error("[MYSQL] Port de connexion invalide.");
+    throw new Error("[MYSQL] Port invalide.");
 }
 
-// Création du pool MySQL
-const pool = mysql.createPool({
+if (!Number.isInteger(DB_CONNECTION_LIMIT) || DB_CONNECTION_LIMIT < 1) {
+    throw new Error("[MYSQL] DB_CONNECTION_LIMIT invalide.");
+}
+
+// Fermeture des connexions inactives
+const DB_MAX_IDLE = Math.min(
+    EST_VERCEL ? 1 : 5,
+    DB_CONNECTION_LIMIT - 1
+);
+
+// =====================================================
+// CRÉATION DU POOL MYSQL NATIF
+// =====================================================
+
+const mysqlPool = mysql.createPool({
 
     host: DB_HOST,
     port: DB_PORT,
@@ -150,7 +169,7 @@ const pool = mysql.createPool({
     password: process.env.DB_PASSWORD || "",
     database: process.env.DB_NAME || "clic",
 
-    // Connexion TLS pour TiDB Cloud
+    // TLS pour TiDB Cloud
     ssl: DB_SSL
         ? {
             minVersion: "TLSv1.2",
@@ -160,35 +179,58 @@ const pool = mysql.createPool({
 
     waitForConnections: true,
 
-    // Limiter les connexions ouvertes par instance Vercel
-    connectionLimit: Number(
-        process.env.DB_CONNECTION_LIMIT ||
-        (EST_VERCEL ? 3 : 10)
-    ),
+    connectionLimit: DB_CONNECTION_LIMIT,
+    maxIdle: DB_MAX_IDLE,
+    idleTimeout: 10000,
 
     queueLimit: 0,
 
     connectTimeout: 10000,
 
+    enableKeepAlive: true,
+    keepAliveInitialDelay: 0,
+
     charset: "utf8mb4"
 });
 
-// Gestion du cycle de vie des connexions sur Vercel
+// =====================================================
+// GESTION DU POOL SUR VERCEL
+// =====================================================
+
+// IMPORTANT : transmettre le pool natif à Vercel,
+// et non le PromisePool.
+
 if (EST_VERCEL) {
 
     const { attachDatabasePool } = require("@vercel/functions");
 
-    attachDatabasePool(pool);
+    attachDatabasePool(mysqlPool);
 
+    console.log("[VERCEL] Pool MySQL natif attaché avec succès.");
 }
+
+// =====================================================
+// INTERFACE PROMISE POUR LE RESTE DU SERVEUR
+// =====================================================
+
+// Toutes les routes existantes continuent d'utiliser
+// pool.execute(), pool.query() et pool.getConnection().
+
+const pool = mysqlPool.promise();
 
 // Informations de configuration
 console.log(
-    `[MYSQL] Environnement : ${EST_PRODUCTION ? "PRODUCTION" : "DEVELOPPEMENT"}`
+    `[MYSQL] Environnement : ${
+        EST_PRODUCTION ? "PRODUCTION" : "DEVELOPPEMENT"
+    }`
 );
 
 console.log(
     `[MYSQL] Serveur : ${EST_PRODUCTION ? "BASE DISTANTE" : DB_HOST}`
+);
+
+console.log(
+    `[MYSQL] Pool : ${DB_CONNECTION_LIMIT} connexions maximum, ${DB_MAX_IDLE} inactives maximum.`
 );
 
 
