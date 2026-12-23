@@ -217,13 +217,16 @@ const mysqlPool = mysql.createPool({
 // IMPORTANT : transmettre le pool natif à Vercel,
 // et non le PromisePool.
 
+let attendreApresReponseVercel = null;
+
 if (EST_VERCEL) {
 
-    const { attachDatabasePool } = require("@vercel/functions");
+    const { attachDatabasePool, waitUntil } = require("@vercel/functions");
 
     attachDatabasePool(mysqlPool);
+    attendreApresReponseVercel = waitUntil;
 
-    console.log("[VERCEL] Pool MySQL natif attaché avec succès.");
+    console.log("[VERCEL] Pool MySQL natif attaché ; waitUntil disponible.");
 }
 
 // =====================================================
@@ -463,6 +466,34 @@ const abonnementService = creerModuleAbonnements({
 });
 
 // =====================================================
+// FILE DURABLE DES WEBHOOKS OPTGATEWAY
+// En production, exécuter une fois le fichier migration_optgateway_webhooks.sql.
+// En développement local, cette table est créée automatiquement.
+// =====================================================
+
+async function initialiserTableWebhookOptgateway() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS optgateway_webhook_events (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            event_id VARCHAR(190) NOT NULL,
+            event_type VARCHAR(100) NOT NULL DEFAULT '',
+            payload_json LONGTEXT NOT NULL,
+            statut ENUM('recu', 'traitement', 'traite', 'ignore', 'erreur')
+                NOT NULL DEFAULT 'recu',
+            tentatives SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+            derniere_erreur TEXT NULL,
+            date_reception DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            date_mise_a_jour DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+            date_traitement DATETIME NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY uq_optgateway_webhook_event_id (event_id),
+            KEY idx_optgateway_webhook_statut_date (statut, date_mise_a_jour)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+}
+
+// =====================================================
 // INITIALISATION UNIQUE DE L'APPLICATION
 // =====================================================
 // Sur Vercel, l'initialisation SQL est exécutée pendant la première
@@ -485,6 +516,7 @@ async function initialiserApplication() {
                 await initialiserTablePreferences();
                 await abonnementService.initialiserTables();
                 await initialiserCatalogue();
+                await initialiserTableWebhookOptgateway();
             } else {
                 console.log(
                     "[MYSQL] Schéma de production déjà préparé : migrations ignorées au démarrage."
@@ -586,28 +618,212 @@ function verifierSignatureOptGateway(corpsBrut, enteteSignature, secret) {
         crypto.timingSafeEqual(signatureRecue, signatureAttendue);
 }
 
+// =====================================================
+// TRAITEMENT ASYNCHRONE ET IDEMPOTENT DES WEBHOOKS
+// =====================================================
+
+async function traiterWebhookOptGateway(webhookRowId) {
+    const [lignes] = await pool.execute(
+        `SELECT id, event_id, event_type, payload_json, statut
+         FROM optgateway_webhook_events
+         WHERE id = ?
+         LIMIT 1`,
+        [webhookRowId]
+    );
+
+    if (lignes.length === 0) {
+        console.warn(`[OPTGATEWAY WEBHOOK] Événement #${webhookRowId} introuvable dans la file.`);
+        return;
+    }
+
+    // Une même notification ne peut être traitée simultanément par deux appels.
+    // Un traitement bloqué depuis 3 minutes peut être repris à la réception d'un doublon.
+    const [prise] = await pool.execute(
+        `UPDATE optgateway_webhook_events
+         SET statut = 'traitement',
+             tentatives = tentatives + 1,
+             derniere_erreur = NULL
+         WHERE id = ?
+           AND (
+                statut IN ('recu', 'erreur')
+                OR (
+                    statut = 'traitement'
+                    AND date_mise_a_jour < DATE_SUB(NOW(), INTERVAL 3 MINUTE)
+                )
+           )`,
+        [webhookRowId]
+    );
+
+    if (prise.affectedRows === 0) {
+        return; // Déjà traité, ignoré ou actuellement pris en charge.
+    }
+
+    try {
+        const evenement = JSON.parse(lignes[0].payload_json);
+        const typeEvenement = String(evenement.type || "");
+
+        if (typeEvenement !== "checkout.session.completed") {
+            await pool.execute(
+                `UPDATE optgateway_webhook_events
+                 SET statut = 'ignore', date_traitement = NOW(), derniere_erreur = NULL
+                 WHERE id = ?`,
+                [webhookRowId]
+            );
+            console.log(
+                `[OPTGATEWAY WEBHOOK] Événement ${lignes[0].event_id} acquitté sans action : ${typeEvenement || 'type inconnu'}.`
+            );
+            return;
+        }
+
+        const donnees = evenement.data && typeof evenement.data === "object"
+            ? evenement.data
+            : {};
+
+        const referenceInterne = String(donnees.reference || "").trim();
+        const referenceFournisseur = String(
+            donnees.payment_id ||
+            (donnees.payment && donnees.payment.id) ||
+            donnees.id ||
+            evenement.id ||
+            lignes[0].event_id
+        ).trim();
+        const devise = String(donnees.currency || "").trim().toUpperCase();
+        const montantFC = Number(donnees.amount);
+
+        if (
+            !referenceInterne ||
+            !referenceFournisseur ||
+            devise !== "CDF" ||
+            !Number.isSafeInteger(montantFC) ||
+            montantFC <= 0
+        ) {
+            const raison = "Données de paiement incomplètes ou invalides (référence, devise ou montant).";
+            await pool.execute(
+                `UPDATE optgateway_webhook_events
+                 SET statut = 'ignore', date_traitement = NOW(), derniere_erreur = ?
+                 WHERE id = ?`,
+                [raison, webhookRowId]
+            );
+            console.error(`[OPTGATEWAY WEBHOOK] ${raison} Événement ${lignes[0].event_id}.`);
+            return;
+        }
+
+        // La connexion DB est déjà utilisée pour lire et verrouiller l'événement.
+        // Ne pas attendre l'initialisation générale (catalogue, SDK, etc.) dans le webhook.
+        const resultat = await abonnementService.confirmerPaiementAbonnement({
+            referenceInterne,
+            referenceFournisseur,
+            fournisseur: "optgateway",
+            montantFC
+        });
+
+        await pool.execute(
+            `UPDATE optgateway_webhook_events
+             SET statut = 'traite', date_traitement = NOW(), derniere_erreur = NULL
+             WHERE id = ?`,
+            [webhookRowId]
+        );
+
+        console.log(
+            `[OPTGATEWAY WEBHOOK] Abonnement #${resultat.abonnementId} confirmé` +
+            `${resultat.alreadyConfirmed ? " (notification répétée)" : ""}.`
+        );
+
+    } catch (error) {
+        try {
+            await pool.execute(
+                `UPDATE optgateway_webhook_events
+                 SET statut = 'erreur', derniere_erreur = ?, date_traitement = NULL
+                 WHERE id = ?`,
+                [String(error.message || "Erreur inconnue").slice(0, 4000), webhookRowId]
+            );
+        } catch (erreurJournalisation) {
+            console.error(
+                `[OPTGATEWAY WEBHOOK] Impossible de journaliser l'échec de l'événement #${webhookRowId} :`,
+                erreurJournalisation.message
+            );
+        }
+        throw error;
+    }
+}
+
+async function traiterWebhookOptGatewayAvecRelances(webhookRowId) {
+    const nombreTentatives = 3;
+
+    for (let tentative = 1; tentative <= nombreTentatives; tentative++) {
+        try {
+            await traiterWebhookOptGateway(webhookRowId);
+            return;
+        } catch (error) {
+            console.error(
+                `[OPTGATEWAY WEBHOOK] Échec du traitement #${webhookRowId} ` +
+                `(tentative ${tentative}/${nombreTentatives}) : ${error.message}`
+            );
+
+            if (tentative < nombreTentatives) {
+                await new Promise(resolve => setTimeout(resolve, 400 * tentative));
+            }
+        }
+    }
+
+    console.error(
+        `[OPTGATEWAY WEBHOOK] L'événement #${webhookRowId} reste en statut 'erreur'. ` +
+        "La notification a été conservée en base pour diagnostic et reprise."
+    );
+}
+
+function planifierTraitementWebhookOptGateway(webhookRowId) {
+    const tache = traiterWebhookOptGatewayAvecRelances(webhookRowId);
+    tache.catch(error => {
+        console.error(
+            `[OPTGATEWAY WEBHOOK] Tâche asynchrone interrompue pour #${webhookRowId} :`,
+            error.message
+        );
+    });
+
+    if (typeof attendreApresReponseVercel === "function") {
+        try {
+            attendreApresReponseVercel(tache);
+        } catch (error) {
+            console.error(
+                "[OPTGATEWAY WEBHOOK] waitUntil indisponible pour cette invocation :",
+                error.message
+            );
+        }
+    }
+}
+
+// =====================================================
+// WEBHOOK OPTGATEWAY — RÉCEPTION RAPIDE ET FILE DURABLE
+// URL : https://backend-clic.vercel.app/webhooks/optgateway
+// =====================================================
+
 app.post("/webhooks/optgateway", async (req, res) => {
     const secretWebhook = String(
         process.env.OPTGATEWAY_WEBHOOK_SECRET || ""
     ).trim();
 
+    // Ne jamais accepter une notification non signée : le secret doit exister
+    // dans l'environnement Vercel qui reçoit réellement l'appel.
     if (!secretWebhook) {
         console.error(
-            "[OPTGATEWAY WEBHOOK] OPTGATEWAY_WEBHOOK_SECRET est absent de l'environnement actif."
+            "[OPTGATEWAY WEBHOOK] Secret absent. Définir OPTGATEWAY_WEBHOOK_SECRET dans Vercel puis redéployer."
         );
         return res.status(503).json({
             success: false,
-            message: "Le secret du webhook OPTgateway n'est pas configuré sur ce serveur."
+            code: "WEBHOOK_SECRET_MISSING",
+            message: "Le secret du webhook OPTgateway n'est pas configuré."
         });
     }
 
     if (!Buffer.isBuffer(req.body)) {
         console.error(
-            "[OPTGATEWAY WEBHOOK] Corps brut indisponible. Vérifiez le middleware express.raw."
+            `[OPTGATEWAY WEBHOOK] Corps brut indisponible. Content-Type reçu : ${req.get("Content-Type") || "absent"}.`
         );
         return res.status(400).json({
             success: false,
-            message: "Le corps brut du webhook est absent ou invalide."
+            code: "RAW_BODY_MISSING",
+            message: "Le corps brut JSON du webhook est absent."
         });
     }
 
@@ -618,6 +834,7 @@ app.post("/webhooks/optgateway", async (req, res) => {
         );
         return res.status(400).json({
             success: false,
+            code: "INVALID_SIGNATURE",
             message: "Signature OPTgateway invalide ou expirée."
         });
     }
@@ -626,12 +843,10 @@ app.post("/webhooks/optgateway", async (req, res) => {
     try {
         evenement = JSON.parse(req.body.toString("utf8"));
     } catch (error) {
-        console.warn(
-            "[OPTGATEWAY WEBHOOK] JSON invalide :",
-            error.message
-        );
+        console.warn("[OPTGATEWAY WEBHOOK] JSON invalide :", error.message);
         return res.status(400).json({
             success: false,
+            code: "INVALID_JSON",
             message: "Le contenu JSON du webhook est invalide."
         });
     }
@@ -639,109 +854,80 @@ app.post("/webhooks/optgateway", async (req, res) => {
     if (!evenement || typeof evenement !== "object" || Array.isArray(evenement)) {
         return res.status(400).json({
             success: false,
+            code: "INVALID_EVENT",
             message: "Format d'événement OPTgateway invalide."
         });
     }
 
-    const typeEvenement = String(evenement.type || "");
-    const donnees = evenement.data && typeof evenement.data === "object"
-        ? evenement.data
-        : {};
+    const typeEvenement = String(evenement.type || "inconnu");
+    const eventId = String(
+        evenement.id ||
+        crypto.createHash("sha256").update(req.body).digest("hex")
+    ).slice(0, 190);
 
     console.log(
-        `[OPTGATEWAY WEBHOOK] Signature vérifiée : ${typeEvenement || "test / type inconnu"}.`
+        `[OPTGATEWAY WEBHOOK] Notification signée reçue : ${typeEvenement}; id=${eventId}.`
     );
 
-    // Les tests de connexion et les événements non concernés sont acquittés.
-    // Aucun abonnement n'est activé par un événement autre qu'un paiement payé.
-    if (typeEvenement !== "checkout.session.completed") {
-        return res.status(200).json({
-            success: true,
-            received: true,
-            processed: false,
-            event: typeEvenement || null
-        });
-    }
-
-    const referenceInterne = String(donnees.reference || "").trim();
-    const referenceFournisseur = String(
-        donnees.payment_id ||
-        (donnees.payment && donnees.payment.id) ||
-        donnees.id ||
-        evenement.id ||
-        ""
-    ).trim();
-    const devise = String(donnees.currency || "").trim().toUpperCase();
-    const montantFC = Number(donnees.amount);
-
-    if (
-        !referenceInterne ||
-        !referenceFournisseur ||
-        devise !== "CDF" ||
-        !Number.isSafeInteger(montantFC) ||
-        montantFC <= 0
-    ) {
-        console.error(
-            "[OPTGATEWAY WEBHOOK] Confirmation ignorée : référence, devise ou montant invalide."
-        );
-        return res.status(200).json({
-            success: true,
-            received: true,
-            processed: false,
-            reason: "invalid_payment_data"
-        });
-    }
-
     try {
-        // La base n'est initialisée qu'après validation de la signature et
-        // identification d'un vrai événement de paiement terminé.
-        await initialiserApplication();
+        // En local, créer la table et initialiser les migrations nécessaires.
+        // En production, la table est créée par le SQL de migration fourni.
+        if (!EST_PRODUCTION) {
+            await initialiserApplication();
+        }
 
-        const resultat = await abonnementService.confirmerPaiementAbonnement({
-            referenceInterne,
-            referenceFournisseur,
-            fournisseur: "optgateway",
-            montantFC
-        });
-
-        console.log(
-            `[OPTGATEWAY WEBHOOK] Abonnement #${resultat.abonnementId} confirmé` +
-            `${resultat.alreadyConfirmed ? " (notification répétée)" : ""}.`
+        // Enregistrer la notification avant de répondre 200 : l'événement ne
+        // disparaît pas si la tâche asynchrone échoue après l'accusé de réception.
+        await pool.execute(
+            `INSERT INTO optgateway_webhook_events (
+                event_id, event_type, payload_json, statut
+             ) VALUES (?, ?, ?, 'recu')
+             ON DUPLICATE KEY UPDATE event_id = VALUES(event_id)`,
+            [eventId, typeEvenement.slice(0, 100), req.body.toString("utf8")]
         );
 
+        const [evenements] = await pool.execute(
+            `SELECT id, statut
+             FROM optgateway_webhook_events
+             WHERE event_id = ?
+             LIMIT 1`,
+            [eventId]
+        );
+
+        if (evenements.length === 0) {
+            throw new Error("La notification n'a pas pu être retrouvée après son enregistrement.");
+        }
+
+        const evenementEnregistre = evenements[0];
+        const dejaTraite = ["traite", "ignore"].includes(evenementEnregistre.statut);
+
+        if (!dejaTraite) {
+            planifierTraitementWebhookOptGateway(Number(evenementEnregistre.id));
+        }
+
+        // Réponse immédiate après enregistrement durable. La confirmation de
+        // l'abonnement est réalisée après la réponse et ne peut donc plus
+        // provoquer un 5xx chez OPTgateway.
         return res.status(200).json({
             success: true,
             received: true,
-            processed: true,
-            alreadyConfirmed: Boolean(resultat.alreadyConfirmed)
+            queued: !dejaTraite,
+            duplicate: !["recu"].includes(evenementEnregistre.statut),
+            event: typeEvenement
         });
 
     } catch (error) {
         console.error(
-            "[OPTGATEWAY WEBHOOK] Confirmation non appliquée :",
+            "[OPTGATEWAY WEBHOOK] Impossible d'enregistrer la notification :",
             error.message
         );
 
-        const erreursDefinitives = [
-            "Référence de paiement CLIC introuvable.",
-            "Le montant confirmé ne correspond pas au montant attendu.",
-            "Cette demande de souscription n'est plus payable.",
-            "Cette référence CLIC a déjà été confirmée avec une autre référence fournisseur."
-        ];
-
-        if (erreursDefinitives.includes(error.message)) {
-            return res.status(200).json({
-                success: true,
-                received: true,
-                processed: false,
-                reason: "payment_not_matched"
-            });
-        }
-
-        return res.status(500).json({
+        // On ne répond 200 que si la notification est durablement enregistrée.
+        // Sinon OPTgateway doit pouvoir effectuer une nouvelle tentative.
+        return res.status(503).json({
             success: false,
-            received: false,
-            message: "Erreur interne pendant le traitement de la notification."
+            code: "WEBHOOK_QUEUE_UNAVAILABLE",
+            message: "La notification n'a pas pu être enregistrée. OPTgateway peut réessayer."
         });
     }
 });
@@ -2608,7 +2794,7 @@ function afficherRoutesDemarrage() {
     console.log("GET  /api/thor/orders");
     console.log("POST /api/thor/result");
     console.log("GET  /api/orders/:id");
-    console.log("POST /webhooks/optgateway (signature HMAC-SHA256 vérifiée)");
+    console.log("POST /webhooks/optgateway (signature vérifiée, file durable, réponse 200 rapide)");
     console.log("GET  /api/health");
     console.log("=========================================\n");
 }
