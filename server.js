@@ -260,18 +260,16 @@ let optgateway = null;
 
 async function initialiserOptGateway() {
     const cleAPI = String(process.env.OPTGATEWAY_KEY || "").trim();
-    const secretWebhook = String(
-        process.env.OPTGATEWAY_WEBHOOK_SECRET || ""
-    ).trim();
 
-    // OPTgateway est un service externe : son absence ne doit pas empêcher
-    // l'API CLIC et les fonctions liées à TiDB de démarrer.
-    if (!cleAPI || !secretWebhook) {
+    // La clé API sert aux paiements sortants (création de session).
+    // La réception des webhooks utilise séparément OPTGATEWAY_WEBHOOK_SECRET
+    // et une vérification HMAC native : elle ne dépend pas du SDK.
+    if (!cleAPI) {
+        OPTGatewaySDK = null;
         optgateway = null;
         console.warn(
-            "[OPTGATEWAY] SDK non initialisé : OPTGATEWAY_KEY et/ou " +
-            "OPTGATEWAY_WEBHOOK_SECRET sont absents de l'environnement Vercel. " +
-            "Les paiements OPTgateway restent indisponibles."
+            "[OPTGATEWAY] SDK sortant non initialisé : OPTGATEWAY_KEY est absent. " +
+            "La réception des webhooks reste possible si OPTGATEWAY_WEBHOOK_SECRET est configuré."
         );
         return false;
     }
@@ -288,14 +286,17 @@ async function initialiserOptGateway() {
             baseUrl: "https://pay.optgateway.com"
         });
 
-        console.log("[OPTGATEWAY] SDK initialisé.");
+        console.log("[OPTGATEWAY] SDK sortant initialisé.");
         return true;
     } catch (error) {
+        OPTGatewaySDK = null;
         optgateway = null;
         console.error(
-            "[OPTGATEWAY] Initialisation impossible :",
+            "[OPTGATEWAY] Initialisation du SDK sortant impossible :",
             error.message
         );
+        // Un échec de chargement du SDK ne doit pas bloquer la réception
+        // indépendante des webhooks signés.
         return false;
     }
 }
@@ -498,6 +499,13 @@ async function initialiserApplication() {
 
 // Ce middleware doit rester AVANT toutes les routes API.
 app.use((req, res, next) => {
+    // Un test de webhook signé doit pouvoir être acquitté sans initialiser
+    // toute la base. Les événements de paiement confirmé initialiseront SQL
+    // juste avant d'appeler le service d'abonnement.
+    if (req.path === "/webhooks/optgateway") {
+        return next();
+    }
+
     initialiserApplication()
         .then(() => next())
         .catch(error => {
@@ -523,46 +531,107 @@ app.use((req, res, next) => {
 // doit posséder une signature OPTGateway valide.
 // =====================================================
 
+// Vérification HMAC conforme à la documentation OPTgateway.
+// En-tête attendu : t=HORODATAGE,v1=SIGNATURE_HEX.
+function verifierSignatureOptGateway(corpsBrut, enteteSignature, secret) {
+    if (!Buffer.isBuffer(corpsBrut) || !secret || !enteteSignature) {
+        return false;
+    }
+
+    const parties = {};
+    for (const element of String(enteteSignature).split(",")) {
+        const separateur = element.indexOf("=");
+        if (separateur <= 0) continue;
+
+        const cle = element.slice(0, separateur).trim();
+        const valeur = element.slice(separateur + 1).trim();
+        if (cle && valeur) parties[cle] = valeur;
+    }
+
+    const horodatage = parties.t;
+    const signatureHex = parties.v1;
+
+    if (
+        !/^\d+$/.test(String(horodatage || "")) ||
+        !/^[a-f0-9]{64}$/i.test(String(signatureHex || ""))
+    ) {
+        return false;
+    }
+
+    const horodatageNombre = Number(horodatage);
+    if (
+        !Number.isSafeInteger(horodatageNombre) ||
+        Math.abs(Math.floor(Date.now() / 1000) - horodatageNombre) > 300
+    ) {
+        return false;
+    }
+
+    const signatureAttendue = crypto
+        .createHmac("sha256", secret)
+        .update(`${horodatage}.`)
+        .update(corpsBrut)
+        .digest();
+
+    const signatureRecue = Buffer.from(signatureHex, "hex");
+
+    return signatureRecue.length === signatureAttendue.length &&
+        crypto.timingSafeEqual(signatureRecue, signatureAttendue);
+}
+
 app.post("/webhooks/optgateway", async (req, res) => {
     const secretWebhook = String(
         process.env.OPTGATEWAY_WEBHOOK_SECRET || ""
     ).trim();
 
+    if (!secretWebhook) {
+        console.error(
+            "[OPTGATEWAY WEBHOOK] OPTGATEWAY_WEBHOOK_SECRET est absent de l'environnement actif."
+        );
+        return res.status(503).json({
+            success: false,
+            message: "Le secret du webhook OPTgateway n'est pas configuré sur ce serveur."
+        });
+    }
+
     if (!Buffer.isBuffer(req.body)) {
+        console.error(
+            "[OPTGATEWAY WEBHOOK] Corps brut indisponible. Vérifiez le middleware express.raw."
+        );
         return res.status(400).json({
             success: false,
             message: "Le corps brut du webhook est absent ou invalide."
         });
     }
 
-    if (
-        !secretWebhook ||
-        !OPTGatewaySDK ||
-        !OPTGatewaySDK.webhooks ||
-        typeof OPTGatewaySDK.webhooks.constructEvent !== "function"
-    ) {
-        console.error("[OPTGATEWAY WEBHOOK] Vérificateur non configuré.");
-        return res.status(503).json({
+    const enteteSignature = req.get("OPTGateway-Signature") || "";
+    if (!verifierSignatureOptGateway(req.body, enteteSignature, secretWebhook)) {
+        console.warn(
+            "[OPTGATEWAY WEBHOOK] Signature invalide ou horodatage expiré."
+        );
+        return res.status(400).json({
             success: false,
-            message: "La vérification des notifications OPTgateway n'est pas configurée."
+            message: "Signature OPTgateway invalide ou expirée."
         });
     }
 
     let evenement;
     try {
-        evenement = OPTGatewaySDK.webhooks.constructEvent(
-            req.body,
-            req.get("OPTGateway-Signature") || "",
-            secretWebhook
-        );
+        evenement = JSON.parse(req.body.toString("utf8"));
     } catch (error) {
         console.warn(
-            "[OPTGATEWAY WEBHOOK] Signature refusée :",
+            "[OPTGATEWAY WEBHOOK] JSON invalide :",
             error.message
         );
         return res.status(400).json({
             success: false,
-            message: "Signature OPTgateway invalide."
+            message: "Le contenu JSON du webhook est invalide."
+        });
+    }
+
+    if (!evenement || typeof evenement !== "object" || Array.isArray(evenement)) {
+        return res.status(400).json({
+            success: false,
+            message: "Format d'événement OPTgateway invalide."
         });
     }
 
@@ -572,12 +641,11 @@ app.post("/webhooks/optgateway", async (req, res) => {
         : {};
 
     console.log(
-        `[OPTGATEWAY WEBHOOK] Notification vérifiée : ${typeEvenement || "type inconnu"}.`
+        `[OPTGATEWAY WEBHOOK] Signature vérifiée : ${typeEvenement || "test / type inconnu"}.`
     );
 
-    // CLIC utilise la page de paiement hébergée :
-    // checkout.session.completed est l'événement de confirmation à traiter.
-    // Les autres événements sont acquittés, mais n'activent jamais un abonnement.
+    // Les tests de connexion et les événements non concernés sont acquittés.
+    // Aucun abonnement n'est activé par un événement autre qu'un paiement payé.
     if (typeEvenement !== "checkout.session.completed") {
         return res.status(200).json({
             success: true,
@@ -598,8 +666,6 @@ app.post("/webhooks/optgateway", async (req, res) => {
     const devise = String(donnees.currency || "").trim().toUpperCase();
     const montantFC = Number(donnees.amount);
 
-    // Les formules PEPELE / SELEKELE sont facturées en FC.
-    // Une notification incomplète ou incohérente ne peut jamais activer la formule.
     if (
         !referenceInterne ||
         !referenceFournisseur ||
@@ -610,8 +676,6 @@ app.post("/webhooks/optgateway", async (req, res) => {
         console.error(
             "[OPTGATEWAY WEBHOOK] Confirmation ignorée : référence, devise ou montant invalide."
         );
-        // Erreur définitive de données : répondre 2xx évite les tentatives
-        // répétées qui ne pourraient pas corriger le contenu de l'événement.
         return res.status(200).json({
             success: true,
             received: true,
@@ -621,6 +685,10 @@ app.post("/webhooks/optgateway", async (req, res) => {
     }
 
     try {
+        // La base n'est initialisée qu'après validation de la signature et
+        // identification d'un vrai événement de paiement terminé.
+        await initialiserApplication();
+
         const resultat = await abonnementService.confirmerPaiementAbonnement({
             referenceInterne,
             referenceFournisseur,
@@ -662,8 +730,6 @@ app.post("/webhooks/optgateway", async (req, res) => {
             });
         }
 
-        // Une erreur technique (par exemple une indisponibilité SQL) doit
-        // provoquer une nouvelle tentative d'OPTgateway.
         return res.status(500).json({
             success: false,
             received: false,
@@ -2534,7 +2600,7 @@ function afficherRoutesDemarrage() {
     console.log("GET  /api/thor/orders");
     console.log("POST /api/thor/result");
     console.log("GET  /api/orders/:id");
-    console.log("POST /webhooks/optgateway (signature vérifiée)");
+    console.log("POST /webhooks/optgateway (signature HMAC-SHA256 vérifiée)");
     console.log("GET  /api/health");
     console.log("=========================================\n");
 }
