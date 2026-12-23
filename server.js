@@ -59,7 +59,23 @@ const corsOptions = {
 
 // CORS doit être activé avant les routes API.
 app.use(cors(corsOptions));
-app.use(express.json({ limit: "20kb" }));
+
+// OPTGateway doit recevoir le corps HTTP BRUT pour vérifier la signature.
+// Les autres routes continuent de recevoir req.body au format JSON.
+const parserCorpsJSON = express.json({ limit: "20kb" });
+const parserCorpsWebhook = express.raw({
+    type: "application/json",
+    limit: "100kb"
+});
+
+app.use((req, res, next) => {
+    const chemin = String(req.path || "/").replace(/\/+$/, "") || "/";
+    const parser = chemin === "/webhooks/optgateway"
+        ? parserCorpsWebhook
+        : parserCorpsJSON;
+
+    return parser(req, res, next);
+});
 
 /*
 const pool = mysql.createPool({
@@ -498,6 +514,162 @@ app.use((req, res, next) => {
                 });
             }
         });
+});
+
+// =====================================================
+// WEBHOOK OPTGATEWAY — NOTIFICATIONS DE PAIEMENT
+// URL publique : https://backend-clic.vercel.app/webhooks/optgateway
+// Méthode : POST. Cette route est publique, mais chaque notification
+// doit posséder une signature OPTGateway valide.
+// =====================================================
+
+app.post("/webhooks/optgateway", async (req, res) => {
+    const secretWebhook = String(
+        process.env.OPTGATEWAY_WEBHOOK_SECRET || ""
+    ).trim();
+
+    if (!Buffer.isBuffer(req.body)) {
+        return res.status(400).json({
+            success: false,
+            message: "Le corps brut du webhook est absent ou invalide."
+        });
+    }
+
+    if (
+        !secretWebhook ||
+        !OPTGatewaySDK ||
+        !OPTGatewaySDK.webhooks ||
+        typeof OPTGatewaySDK.webhooks.constructEvent !== "function"
+    ) {
+        console.error("[OPTGATEWAY WEBHOOK] Vérificateur non configuré.");
+        return res.status(503).json({
+            success: false,
+            message: "La vérification des notifications OPTgateway n'est pas configurée."
+        });
+    }
+
+    let evenement;
+    try {
+        evenement = OPTGatewaySDK.webhooks.constructEvent(
+            req.body,
+            req.get("OPTGateway-Signature") || "",
+            secretWebhook
+        );
+    } catch (error) {
+        console.warn(
+            "[OPTGATEWAY WEBHOOK] Signature refusée :",
+            error.message
+        );
+        return res.status(400).json({
+            success: false,
+            message: "Signature OPTgateway invalide."
+        });
+    }
+
+    const typeEvenement = String(evenement.type || "");
+    const donnees = evenement.data && typeof evenement.data === "object"
+        ? evenement.data
+        : {};
+
+    console.log(
+        `[OPTGATEWAY WEBHOOK] Notification vérifiée : ${typeEvenement || "type inconnu"}.`
+    );
+
+    // CLIC utilise la page de paiement hébergée :
+    // checkout.session.completed est l'événement de confirmation à traiter.
+    // Les autres événements sont acquittés, mais n'activent jamais un abonnement.
+    if (typeEvenement !== "checkout.session.completed") {
+        return res.status(200).json({
+            success: true,
+            received: true,
+            processed: false,
+            event: typeEvenement || null
+        });
+    }
+
+    const referenceInterne = String(donnees.reference || "").trim();
+    const referenceFournisseur = String(
+        donnees.payment_id ||
+        (donnees.payment && donnees.payment.id) ||
+        donnees.id ||
+        evenement.id ||
+        ""
+    ).trim();
+    const devise = String(donnees.currency || "").trim().toUpperCase();
+    const montantFC = Number(donnees.amount);
+
+    // Les formules PEPELE / SELEKELE sont facturées en FC.
+    // Une notification incomplète ou incohérente ne peut jamais activer la formule.
+    if (
+        !referenceInterne ||
+        !referenceFournisseur ||
+        devise !== "CDF" ||
+        !Number.isSafeInteger(montantFC) ||
+        montantFC <= 0
+    ) {
+        console.error(
+            "[OPTGATEWAY WEBHOOK] Confirmation ignorée : référence, devise ou montant invalide."
+        );
+        // Erreur définitive de données : répondre 2xx évite les tentatives
+        // répétées qui ne pourraient pas corriger le contenu de l'événement.
+        return res.status(200).json({
+            success: true,
+            received: true,
+            processed: false,
+            reason: "invalid_payment_data"
+        });
+    }
+
+    try {
+        const resultat = await abonnementService.confirmerPaiementAbonnement({
+            referenceInterne,
+            referenceFournisseur,
+            fournisseur: "optgateway",
+            montantFC
+        });
+
+        console.log(
+            `[OPTGATEWAY WEBHOOK] Abonnement #${resultat.abonnementId} confirmé` +
+            `${resultat.alreadyConfirmed ? " (notification répétée)" : ""}.`
+        );
+
+        return res.status(200).json({
+            success: true,
+            received: true,
+            processed: true,
+            alreadyConfirmed: Boolean(resultat.alreadyConfirmed)
+        });
+
+    } catch (error) {
+        console.error(
+            "[OPTGATEWAY WEBHOOK] Confirmation non appliquée :",
+            error.message
+        );
+
+        const erreursDefinitives = [
+            "Référence de paiement CLIC introuvable.",
+            "Le montant confirmé ne correspond pas au montant attendu.",
+            "Cette demande de souscription n'est plus payable.",
+            "Cette référence CLIC a déjà été confirmée avec une autre référence fournisseur."
+        ];
+
+        if (erreursDefinitives.includes(error.message)) {
+            return res.status(200).json({
+                success: true,
+                received: true,
+                processed: false,
+                reason: "payment_not_matched"
+            });
+        }
+
+        // Une erreur technique (par exemple une indisponibilité SQL) doit
+        // provoquer une nouvelle tentative d'OPTgateway.
+        return res.status(500).json({
+            success: false,
+            received: false,
+            message: "Erreur interne pendant le traitement de la notification."
+        });
+    }
 });
 
 // Informations publiques nécessaires au bouton Google Identity Services.
@@ -2362,6 +2534,7 @@ function afficherRoutesDemarrage() {
     console.log("GET  /api/thor/orders");
     console.log("POST /api/thor/result");
     console.log("GET  /api/orders/:id");
+    console.log("POST /webhooks/optgateway (signature vérifiée)");
     console.log("GET  /api/health");
     console.log("=========================================\n");
 }
