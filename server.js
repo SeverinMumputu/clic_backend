@@ -1,4 +1,5 @@
 const express = require("express");
+const cors = require("cors");
 const mysql = require("mysql2");
 const crypto = require("crypto");
 const { OAuth2Client } = require("google-auth-library");
