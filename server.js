@@ -64,7 +64,7 @@ app.use(cors(corsOptions));
 // Les autres routes continuent de recevoir req.body au format JSON.
 const parserCorpsJSON = express.json({ limit: "20kb" });
 const parserCorpsWebhook = express.raw({
-    type: "application/json",
+    type: ["application/json", "application/*+json"],
     limit: "100kb"
 });
 
@@ -124,6 +124,13 @@ const DB_CONNECTION_LIMIT = Number(
     (EST_VERCEL ? 3 : 10)
 );
 
+// OPTGateway attend une réponse HTTP 2xx en moins de 10 secondes.
+// Sur Vercel, limiter le handshake MySQL pour éviter que la fonction
+// n'expire avant de pouvoir retourner une réponse exploitable.
+const DB_CONNECT_TIMEOUT_MS = Number(
+    process.env.DB_CONNECT_TIMEOUT_MS || (EST_VERCEL ? 4500 : 10000)
+);
+
 // Vérification de la configuration
 if (EST_PRODUCTION) {
 
@@ -167,6 +174,10 @@ if (!Number.isInteger(DB_CONNECTION_LIMIT) || DB_CONNECTION_LIMIT < 1) {
     throw new Error("[MYSQL] DB_CONNECTION_LIMIT invalide.");
 }
 
+if (!Number.isInteger(DB_CONNECT_TIMEOUT_MS) || DB_CONNECT_TIMEOUT_MS < 1000) {
+    throw new Error("[MYSQL] DB_CONNECT_TIMEOUT_MS invalide (minimum 1000 ms).");
+}
+
 // Fermeture des connexions inactives
 const DB_MAX_IDLE = Math.min(
     EST_VERCEL ? 1 : 5,
@@ -202,7 +213,7 @@ const mysqlPool = mysql.createPool({
 
     queueLimit: 0,
 
-    connectTimeout: 10000,
+    connectTimeout: DB_CONNECT_TIMEOUT_MS,
 
     enableKeepAlive: true,
     keepAliveInitialDelay: 0,
@@ -453,18 +464,6 @@ function presenterUtilisateur(utilisateur) {
     };
 }
 
-const creerModuleAbonnements = require("./abonnements");
-
-const abonnementService = creerModuleAbonnements({
-    app,
-    pool,
-    exigerAuthentification,
-    verifierOrigineNavigateur,
-    // Getter indispensable : optgateway est initialisé de façon asynchrone
-    // après la création du module. Passer directement la variable capturerait null.
-    getOptgateway: () => optgateway
-});
-
 // =====================================================
 // FILE DURABLE DES WEBHOOKS OPTGATEWAY
 // En production, exécuter une fois le fichier migration_optgateway_webhooks.sql.
@@ -565,6 +564,20 @@ app.use((req, res, next) => {
 });
 
 // =====================================================
+// MODULE ABONNEMENTS — ROUTES APRÈS INITIALISATION
+// =====================================================
+
+const creerModuleAbonnements = require("./abonnements");
+
+const abonnementService = creerModuleAbonnements({
+    app,
+    pool,
+    exigerAuthentification,
+    verifierOrigineNavigateur,
+    getOptgateway: () => optgateway
+});
+
+// =====================================================
 // WEBHOOK OPTGATEWAY — NOTIFICATIONS DE PAIEMENT
 // URL publique : https://backend-clic.vercel.app/webhooks/optgateway
 // Méthode : POST. Cette route est publique, mais chaque notification
@@ -619,6 +632,92 @@ function verifierSignatureOptGateway(corpsBrut, enteteSignature, secret) {
 }
 
 // =====================================================
+// ENREGISTREMENT DURABLE DU WEBHOOK
+// Une seule requête SQL : évite le SELECT supplémentaire avant le HTTP 200.
+// La table optgateway_webhook_events existe déjà en production.
+// =====================================================
+
+const ERREURS_MYSQL_TRANSITOIRES_WEBHOOK = new Set([
+    "PROTOCOL_CONNECTION_LOST",
+    "PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR",
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "EPIPE",
+    "ER_LOCK_DEADLOCK"
+]);
+
+function journaliserErreurWebhook(etape, error, tentative = 1) {
+    console.error("[OPTGATEWAY WEBHOOK]", JSON.stringify({
+        etape,
+        tentative,
+        code: error && error.code ? String(error.code) : "UNKNOWN",
+        errno: error && error.errno ? error.errno : null,
+        sqlState: error && error.sqlState ? String(error.sqlState) : null,
+        message: error && error.message ? String(error.message).slice(0, 1000) : "Erreur inconnue"
+    }));
+}
+
+async function enregistrerWebhookDurable(eventId, typeEvenement, payloadJson) {
+    const nombreTentatives = 2;
+    let derniereErreur = null;
+
+    for (let tentative = 1; tentative <= nombreTentatives; tentative++) {
+        let connexion = null;
+
+        try {
+            connexion = await pool.getConnection();
+
+            const [resultat] = await connexion.execute(
+                `INSERT INTO optgateway_webhook_events (
+                    event_id, event_type, payload_json, statut
+                 ) VALUES (?, ?, ?, 'recu')
+                 ON DUPLICATE KEY UPDATE
+                    id = LAST_INSERT_ID(id)`,
+                [eventId, typeEvenement.slice(0, 100), payloadJson]
+            );
+
+            // LAST_INSERT_ID(id) renvoie aussi l'identifiant de la ligne existante
+            // en cas de notification répétée (contrainte UNIQUE sur event_id).
+            const webhookRowId = String(result.insertId || "");
+
+            if (!/^\d+$/.test(webhookRowId) || webhookRowId === "0") {
+                throw new Error("MySQL n'a pas retourné l'identifiant de l'événement enregistré.");
+            }
+
+            return {
+                id: webhookRowId,
+                duplicate: Number(result.affectedRows) === 0
+            };
+
+        } catch (error) {
+            derniereErreur = error;
+            journaliserErreurWebhook("INSERT_QUEUE", error, tentative);
+
+            const code = String(error && error.code || "");
+            const estTransitoire = ERREURS_MYSQL_TRANSITOIRES_WEBHOOK.has(code);
+
+            if (!estTransitoire || tentative === nombreTentatives) {
+                break;
+            }
+
+            // Laisser le pool écarter une connexion défaillante avant la reprise.
+            await new Promise(resolve => setTimeout(resolve, 150));
+
+        } finally {
+            if (connexion) {
+                try {
+                    connexion.release();
+                } catch (releaseError) {
+                    journaliserErreurWebhook("RELEASE_CONNECTION", releaseError, tentative);
+                }
+            }
+        }
+    }
+
+    throw derniereErreur || new Error("Impossible d'enregistrer le webhook dans MySQL.");
+}
+
+// =====================================================
 // TRAITEMENT ASYNCHRONE ET IDEMPOTENT DES WEBHOOKS
 // =====================================================
 
@@ -636,8 +735,6 @@ async function traiterWebhookOptGateway(webhookRowId) {
         return;
     }
 
-    // Une même notification ne peut être traitée simultanément par deux appels.
-    // Un traitement bloqué depuis 3 minutes peut être repris à la réception d'un doublon.
     const [prise] = await pool.execute(
         `UPDATE optgateway_webhook_events
          SET statut = 'traitement',
@@ -654,79 +751,132 @@ async function traiterWebhookOptGateway(webhookRowId) {
         [webhookRowId]
     );
 
-    if (prise.affectedRows === 0) {
-        return; // Déjà traité, ignoré ou actuellement pris en charge.
-    }
+    if (prise.affectedRows === 0) return;
 
     try {
         const evenement = JSON.parse(lignes[0].payload_json);
         const typeEvenement = String(evenement.type || "");
-
-        if (typeEvenement !== "checkout.session.completed") {
-            await pool.execute(
-                `UPDATE optgateway_webhook_events
-                 SET statut = 'ignore', date_traitement = NOW(), derniere_erreur = NULL
-                 WHERE id = ?`,
-                [webhookRowId]
-            );
-            console.log(
-                `[OPTGATEWAY WEBHOOK] Événement ${lignes[0].event_id} acquitté sans action : ${typeEvenement || 'type inconnu'}.`
-            );
-            return;
-        }
-
         const donnees = evenement.data && typeof evenement.data === "object"
             ? evenement.data
             : {};
 
-        const referenceInterne = String(donnees.reference || "").trim();
-        const referenceFournisseur = String(
-            donnees.payment_id ||
-            (donnees.payment && donnees.payment.id) ||
-            donnees.id ||
-            evenement.id ||
-            lignes[0].event_id
-        ).trim();
-        const devise = String(donnees.currency || "").trim().toUpperCase();
-        const montantFC = Number(donnees.amount);
+        const evenementsPositifs = new Set([
+            "checkout.session.completed",
+            "payment.succeeded"
+        ]);
 
-        if (
-            !referenceInterne ||
-            !referenceFournisseur ||
-            devise !== "CDF" ||
-            !Number.isSafeInteger(montantFC) ||
-            montantFC <= 0
-        ) {
-            const raison = "Données de paiement incomplètes ou invalides (référence, devise ou montant).";
+        const evenementsAnnules = new Set([
+            "payment.cancelled",
+            "checkout.session.cancelled"
+        ]);
+
+        const evenementsEchoues = new Set([
+            "payment.failed",
+            "payment.expired",
+            "checkout.session.expired"
+        ]);
+
+        if (evenementsPositifs.has(typeEvenement)) {
+            const referenceInterne = String(donnees.reference || "").trim();
+            const referenceFournisseur = String(
+                donnees.payment_id ||
+                (donnees.payment && donnees.payment.id) ||
+                donnees.id ||
+                evenement.id ||
+                lignes[0].event_id
+            ).trim();
+            const devise = String(donnees.currency || "").trim().toUpperCase();
+            const montantFC = Number(donnees.amount);
+
+            if (
+                !referenceInterne ||
+                !referenceFournisseur ||
+                devise !== "CDF" ||
+                !Number.isSafeInteger(montantFC) ||
+                montantFC <= 0
+            ) {
+                // Une confirmation positive signée mais incomplète doit rester
+                // visible en erreur pour diagnostic ; ne pas la classer ignorée.
+                throw new Error(
+                    `Données de paiement positives incomplètes ou invalides : reference=${Boolean(referenceInterne)}, devise=${devise || "absente"}, montant=${String(donnees.amount)}`
+                );
+            }
+
+            const resultat = await abonnementService.confirmerPaiementAbonnement({
+                referenceInterne,
+                referenceFournisseur,
+                fournisseur: "optgateway",
+                montantFC
+            });
+
+            await pool.execute(
+                `UPDATE optgateway_webhook_events
+                 SET statut = 'traite', date_traitement = NOW(), derniere_erreur = NULL
+                 WHERE id = ?`,
+                [webhookRowId]
+            );
+
+            console.log(
+                `[OPTGATEWAY WEBHOOK] Abonnement #${resultat.abonnementId} confirmé` +
+                `${resultat.alreadyConfirmed ? " (événement positif répété)" : ""} par ${typeEvenement}.`
+            );
+            return;
+        }
+
+        if (evenementsAnnules.has(typeEvenement) || evenementsEchoues.has(typeEvenement)) {
+            const referenceInterne = String(donnees.reference || "").trim();
+            if (!referenceInterne) {
+                throw new Error(`Référence CLIC absente de l'événement ${typeEvenement}.`);
+            }
+
+            const statutFinal = evenementsAnnules.has(typeEvenement)
+                ? "annule"
+                : "echoue";
+
+            const resultat = await abonnementService.terminerDemandePaiementAbonnement({
+                referenceInterne,
+                statut: statutFinal
+            });
+
+            await pool.execute(
+                `UPDATE optgateway_webhook_events
+                 SET statut = ?, date_traitement = NOW(), derniere_erreur = NULL
+                 WHERE id = ?`,
+                [resultat.found ? "traite" : "ignore", webhookRowId]
+            );
+
+            console.log(
+                `[OPTGATEWAY WEBHOOK] ${typeEvenement} : ` +
+                (resultat.found
+                    ? `demande CLIC #${resultat.abonnementId} clôturée (${statutFinal}).`
+                    : "aucune demande d'abonnement CLIC correspondante.")
+            );
+            return;
+        }
+
+        if (typeEvenement === "payment.review_required") {
+            // OPTGateway examine encore le paiement : ne pas activer et ne pas
+            // marquer la demande comme échouée. Le client reste en attente.
             await pool.execute(
                 `UPDATE optgateway_webhook_events
                  SET statut = 'ignore', date_traitement = NOW(), derniere_erreur = ?
                  WHERE id = ?`,
-                [raison, webhookRowId]
+                ["Paiement en vérification par OPTgateway ; abonnement laissé en attente.", webhookRowId]
             );
-            console.error(`[OPTGATEWAY WEBHOOK] ${raison} Événement ${lignes[0].event_id}.`);
+            console.warn(
+                `[OPTGATEWAY WEBHOOK] Paiement en vérification : événement ${lignes[0].event_id}.`
+            );
             return;
         }
 
-        // La connexion DB est déjà utilisée pour lire et verrouiller l'événement.
-        // Ne pas attendre l'initialisation générale (catalogue, SDK, etc.) dans le webhook.
-        const resultat = await abonnementService.confirmerPaiementAbonnement({
-            referenceInterne,
-            referenceFournisseur,
-            fournisseur: "optgateway",
-            montantFC
-        });
-
         await pool.execute(
             `UPDATE optgateway_webhook_events
-             SET statut = 'traite', date_traitement = NOW(), derniere_erreur = NULL
+             SET statut = 'ignore', date_traitement = NOW(), derniere_erreur = NULL
              WHERE id = ?`,
             [webhookRowId]
         );
-
         console.log(
-            `[OPTGATEWAY WEBHOOK] Abonnement #${resultat.abonnementId} confirmé` +
-            `${resultat.alreadyConfirmed ? " (notification répétée)" : ""}.`
+            `[OPTGATEWAY WEBHOOK] Événement ${lignes[0].event_id} ignoré : ${typeEvenement || "type inconnu"}.`
         );
 
     } catch (error) {
@@ -797,6 +947,17 @@ function planifierTraitementWebhookOptGateway(webhookRowId) {
 // WEBHOOK OPTGATEWAY — RÉCEPTION RAPIDE ET FILE DURABLE
 // URL : https://backend-clic.vercel.app/webhooks/optgateway
 // =====================================================
+
+// Vérification de routage : permet de confirmer que Vercel atteint bien Express.
+// OPTGateway doit continuer à envoyer les notifications en POST.
+app.get("/webhooks/optgateway", (req, res) => {
+    return res.status(200).json({
+        success: true,
+        endpoint: "optgateway-webhook",
+        method: "POST",
+        ready: true
+    });
+});
 
 app.post("/webhooks/optgateway", async (req, res) => {
     const secretWebhook = String(
@@ -870,64 +1031,37 @@ app.post("/webhooks/optgateway", async (req, res) => {
     );
 
     try {
-        // En local, créer la table et initialiser les migrations nécessaires.
-        // En production, la table est créée par le SQL de migration fourni.
-        if (!EST_PRODUCTION) {
-            await initialiserApplication();
-        }
-
-        // Enregistrer la notification avant de répondre 200 : l'événement ne
-        // disparaît pas si la tâche asynchrone échoue après l'accusé de réception.
-        await pool.execute(
-            `INSERT INTO optgateway_webhook_events (
-                event_id, event_type, payload_json, statut
-             ) VALUES (?, ?, ?, 'recu')
-             ON DUPLICATE KEY UPDATE event_id = VALUES(event_id)`,
-            [eventId, typeEvenement.slice(0, 100), req.body.toString("utf8")]
+        // La table est déjà migrée en production. Ne pas déclencher ici
+        // l'initialisation générale (catalogue, préférences, SDK, etc.).
+        // L'événement doit seulement être écrit durablement dans la file.
+        const enregistrement = await enregistrerWebhookDurable(
+            eventId,
+            typeEvenement,
+            req.body.toString("utf8")
         );
 
-        const [evenements] = await pool.execute(
-            `SELECT id, statut
-             FROM optgateway_webhook_events
-             WHERE event_id = ?
-             LIMIT 1`,
-            [eventId]
-        );
+        // Le traitement métier est idempotent : même un doublon peut être
+        // planifié ; la mise à jour conditionnelle empêchera le double traitement.
+        planifierTraitementWebhookOptGateway(enregistrement.id);
 
-        if (evenements.length === 0) {
-            throw new Error("La notification n'a pas pu être retrouvée après son enregistrement.");
-        }
-
-        const evenementEnregistre = evenements[0];
-        const dejaTraite = ["traite", "ignore"].includes(evenementEnregistre.statut);
-
-        if (!dejaTraite) {
-            planifierTraitementWebhookOptGateway(Number(evenementEnregistre.id));
-        }
-
-        // Réponse immédiate après enregistrement durable. La confirmation de
-        // l'abonnement est réalisée après la réponse et ne peut donc plus
-        // provoquer un 5xx chez OPTgateway.
+        // OPTGateway reçoit le HTTP 200 dès que l'événement est durablement stocké.
         return res.status(200).json({
             success: true,
             received: true,
-            queued: !dejaTraite,
-            duplicate: !["recu"].includes(evenementEnregistre.statut),
+            queued: true,
+            duplicate: enregistrement.duplicate,
             event: typeEvenement
         });
 
     } catch (error) {
-        console.error(
-            "[OPTGATEWAY WEBHOOK] Impossible d'enregistrer la notification :",
-            error.message
-        );
+        journaliserErreurWebhook("QUEUE_UNAVAILABLE", error);
 
-        // On ne répond 200 que si la notification est durablement enregistrée.
-        // Sinon OPTgateway doit pouvoir effectuer une nouvelle tentative.
+        // Ne jamais accuser réception si l'événement n'a pas été stocké.
+        // OPTGateway pourra alors effectuer une nouvelle tentative.
         return res.status(503).json({
             success: false,
             code: "WEBHOOK_QUEUE_UNAVAILABLE",
-            message: "La notification n'a pas pu être enregistrée. OPTgateway peut réessayer."
+            message: "La notification n'a pas pu être enregistrée dans la file durable."
         });
     }
 });
@@ -2731,18 +2865,33 @@ app.get("/api/orders/:id", exigerAuthentification, async (req, res) => {
 app.get("/api/health", async (req, res) => {
     try {
         await pool.query("SELECT 1");
+
+        // Vérifie précisément les droits SELECT et l'existence de la table utilisée
+        // par le webhook, sans lire ni exposer les données des notifications.
+        await pool.query("SELECT id FROM optgateway_webhook_events LIMIT 0");
+
         return res.json({
             success: true,
             service: "CLIC Backend API",
             status: "online",
-            database: "connected"
+            database: "connected",
+            webhookQueue: "available"
         });
     } catch (error) {
+        console.error("[HEALTH] Vérification MySQL / file webhook impossible :", {
+            code: error.code || "UNKNOWN",
+            errno: error.errno || null,
+            sqlState: error.sqlState || null,
+            message: error.message
+        });
+
         return res.status(503).json({
             success: false,
             service: "CLIC Backend API",
             status: "online",
-            database: "disconnected"
+            database: "unavailable_or_schema_error",
+            webhookQueue: "unavailable",
+            errorCode: error.code || "DB_ERROR"
         });
     }
 });
@@ -2794,10 +2943,51 @@ function afficherRoutesDemarrage() {
     console.log("GET  /api/thor/orders");
     console.log("POST /api/thor/result");
     console.log("GET  /api/orders/:id");
+    console.log("GET  /webhooks/optgateway (vérification de routage)");
     console.log("POST /webhooks/optgateway (signature vérifiée, file durable, réponse 200 rapide)");
     console.log("GET  /api/health");
     console.log("=========================================\n");
 }
+
+// =====================================================
+// ERREURS EXPRESS — notamment erreurs de lecture du corps HTTP brut
+// =====================================================
+
+app.use((error, req, res, next) => {
+    if (res.headersSent) {
+        return next(error);
+    }
+
+    const statutDemande = Number(error.status || error.statusCode || 500);
+    const statut = Number.isInteger(statutDemande) && statutDemande >= 400 && statutDemande < 500
+        ? statutDemande
+        : 500;
+
+    console.error("[EXPRESS] Erreur middleware :", {
+        path: req.path,
+        method: req.method,
+        status: statut,
+        code: error.code || error.type || "UNKNOWN",
+        message: error.message || "Erreur inconnue"
+    });
+
+    if (req.path === "/webhooks/optgateway") {
+        return res.status(statut).json({
+            success: false,
+            code: statut === 413 ? "WEBHOOK_BODY_TOO_LARGE" : "WEBHOOK_REQUEST_INVALID",
+            message: statut === 413
+                ? "Le corps du webhook dépasse la taille autorisée."
+                : "La requête webhook ne peut pas être lue."
+        });
+    }
+
+    return res.status(statut).json({
+        success: false,
+        message: statut === 500
+            ? "Erreur interne du serveur."
+            : "Requête invalide."
+    });
+});
 
 if (EST_VERCEL) {
     // Vercel détecte server.js et exécute l'application Express comme
