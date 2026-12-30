@@ -216,6 +216,10 @@ function creerModuleAbonnements({
 }
 
     async function marquerDemandePaiementEchouee(abonnementId, referencePaiement) {
+        // Ne jamais clôturer une tentative indéterminée : une erreur SQL survenue
+        // avant la lecture de sa référence ne prouve pas que le paiement a échoué.
+        if (!referencePaiement) return;
+
         let connexion;
         try {
             connexion = await pool.getConnection();
@@ -956,42 +960,58 @@ function creerModuleAbonnements({
 
             let referencePaiement = null;
             try {
-                const [lignes] = await pool.execute(
+                // TiDB ne prend pas en charge les sous-requêtes scalaires dans
+                // une condition JOIN ... ON. Lire d'abord l'abonnement, puis
+                // sa dernière tentative dans une requête indépendante.
+                const [abonnements] = await pool.execute(
                     `SELECT
-                        a.id,
-                        a.utilisateur_id,
-                        a.reference_publique,
-                        a.formule_code,
-                        a.montant_fc,
-                        a.duree_jours,
-                        a.statut AS abonnement_statut,
-                        p.reference_interne,
-                        p.statut AS paiement_statut
-                     FROM abonnements_utilisateurs a
-                     LEFT JOIN paiements_abonnements p
-                        ON p.id = (
-                            SELECT p2.id
-                            FROM paiements_abonnements p2
-                            WHERE p2.abonnement_id = a.id
-                            ORDER BY p2.id DESC
-                            LIMIT 1
-                        )
-                     WHERE a.id = ?
-                       AND a.utilisateur_id = ?
+                        id,
+                        utilisateur_id,
+                        reference_publique,
+                        formule_code,
+                        montant_fc,
+                        duree_jours,
+                        statut AS abonnement_statut
+                     FROM abonnements_utilisateurs
+                     WHERE id = ?
+                       AND utilisateur_id = ?
                      LIMIT 1`,
                     [id, req.utilisateur.id]
                 );
 
-                if (lignes.length === 0) {
+                if (abonnements.length === 0) {
                     return res.status(404).json({
                         success: false,
                         message: "Demande de souscription introuvable."
                     });
                 }
 
-                const paiement = lignes[0];
-                if (["actif", "expire"].includes(paiement.abonnement_statut) ||
-                    paiement.paiement_statut === "confirme") {
+                const paiement = abonnements[0];
+
+                // ORDER BY + LIMIT est compatible TiDB et renvoie la tentative
+                // la plus récente, sans sous-requête dans une clause ON.
+                const [dernieresTentatives] = await pool.execute(
+                    `SELECT reference_interne, statut AS paiement_statut
+                     FROM paiements_abonnements
+                     WHERE abonnement_id = ?
+                     ORDER BY id DESC
+                     LIMIT 1`,
+                    [id]
+                );
+
+                const derniereTentative = dernieresTentatives[0] || null;
+                paiement.reference_interne = derniereTentative?.reference_interne || null;
+                paiement.paiement_statut = derniereTentative?.paiement_statut || null;
+                const statutsAbonnementPayables = [
+                    "en_attente_paiement",
+                    "paiement_echoue",
+                    "annule"
+                ];
+
+                if (
+                    !statutsAbonnementPayables.includes(paiement.abonnement_statut) ||
+                    paiement.paiement_statut === "confirme"
+                ) {
                     return res.status(409).json({
                         success: false,
                         code: "SOUSCRIPTION_NON_PAYABLE",
@@ -1074,11 +1094,25 @@ function creerModuleAbonnements({
                 });
 
             } catch (error) {
-                console.error("[ABONNEMENTS] Reprise Checkout impossible :", error.message);
-                await marquerDemandePaiementEchouee(
-                    id,
-                    error.referencePaiement || referencePaiement
-                );
+                const referenceEnEchec = error.referencePaiement || referencePaiement;
+
+                console.error("[ABONNEMENTS] Reprise Checkout impossible :", {
+                    abonnementId: id,
+                    referencePaiement: referenceEnEchec || null,
+                    code: error.code || "UNKNOWN",
+                    errno: error.errno || null,
+                    sqlState: error.sqlState || null,
+                    sqlMessage: error.sqlMessage || null,
+                    message: error.message || "Erreur inconnue"
+                });
+
+                // Une erreur SQL de lecture ne doit pas marquer arbitrairement
+                // le dernier paiement comme échoué. Seule une tentative connue
+                // et réellement envoyée au Checkout peut être clôturée ici.
+                if (referenceEnEchec) {
+                    await marquerDemandePaiementEchouee(id, referenceEnEchec);
+                }
+
                 return res.status(502).json({
                     success: false,
                     code: error.code || "OPTGATEWAY_CHECKOUT_RESUME_FAILED",
