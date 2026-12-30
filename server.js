@@ -476,6 +476,7 @@ async function initialiserTableWebhookOptgateway() {
             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
             event_id VARCHAR(190) NOT NULL,
             event_type VARCHAR(100) NOT NULL DEFAULT '',
+            reference_interne VARCHAR(190) NULL,
             payload_json LONGTEXT NOT NULL,
             statut ENUM('recu', 'traitement', 'traite', 'ignore', 'erreur')
                 NOT NULL DEFAULT 'recu',
@@ -487,7 +488,70 @@ async function initialiserTableWebhookOptgateway() {
             date_traitement DATETIME NULL,
             PRIMARY KEY (id),
             UNIQUE KEY uq_optgateway_webhook_event_id (event_id),
-            KEY idx_optgateway_webhook_statut_date (statut, date_mise_a_jour)
+            KEY idx_optgateway_webhook_statut_date (statut, date_mise_a_jour),
+            KEY idx_optgateway_webhook_reference (reference_interne, date_reception)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+
+    // Mise à niveau des bases locales qui possèdent déjà l'ancienne table.
+    const [colonnes] = await pool.execute(
+        `SELECT COLUMN_NAME
+         FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'optgateway_webhook_events'
+           AND COLUMN_NAME = 'reference_interne'`
+    );
+
+    if (colonnes.length === 0) {
+        await pool.query(
+            `ALTER TABLE optgateway_webhook_events
+             ADD COLUMN reference_interne VARCHAR(190) NULL AFTER event_type`
+        );
+    }
+
+    const [index] = await pool.execute(
+        `SELECT INDEX_NAME
+         FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'optgateway_webhook_events'
+           AND INDEX_NAME = 'idx_optgateway_webhook_reference'`
+    );
+
+    if (index.length === 0) {
+        await pool.query(
+            `CREATE INDEX idx_optgateway_webhook_reference
+             ON optgateway_webhook_events (reference_interne, date_reception)`
+        );
+    }
+}
+
+//table des paiement de commande
+async function initialiserTablePaiementsCommandes() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS paiements_commandes (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            commande_id BIGINT UNSIGNED NOT NULL,
+            reference_interne CHAR(36) NOT NULL,
+            fournisseur VARCHAR(50) NULL,
+            reference_fournisseur VARCHAR(190) NULL,
+            montant_fc BIGINT UNSIGNED NOT NULL,
+            statut ENUM('en_attente', 'confirme', 'echoue', 'annule')
+                NOT NULL DEFAULT 'en_attente',
+            session_id VARCHAR(190) NULL,
+            date_creation DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            date_confirmation DATETIME NULL,
+            date_mise_a_jour DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (id),
+            UNIQUE KEY uq_paiements_commandes_commande (commande_id),
+            UNIQUE KEY uq_paiements_commandes_reference (reference_interne),
+            UNIQUE KEY uq_paiements_commandes_fournisseur (fournisseur, reference_fournisseur),
+            KEY idx_paiements_commandes_statut (statut, date_creation),
+            CONSTRAINT fk_paiements_commandes_commande
+                FOREIGN KEY (commande_id)
+                REFERENCES commandes (id)
+                ON UPDATE CASCADE
+                ON DELETE RESTRICT
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
 }
@@ -516,6 +580,7 @@ async function initialiserApplication() {
                 await abonnementService.initialiserTables();
                 await initialiserCatalogue();
                 await initialiserTableWebhookOptgateway();
+                await initialiserTablePaiementsCommandes();
             } else {
                 console.log(
                     "[MYSQL] Schéma de production déjà préparé : migrations ignorées au démarrage."
@@ -657,7 +722,7 @@ function journaliserErreurWebhook(etape, error, tentative = 1) {
     }));
 }
 
-async function enregistrerWebhookDurable(eventId, typeEvenement, payloadJson) {
+async function enregistrerWebhookDurable(eventId, typeEvenement, payloadJson, referenceInterne) {
     const nombreTentatives = 2;
     let derniereErreur = null;
 
@@ -667,14 +732,13 @@ async function enregistrerWebhookDurable(eventId, typeEvenement, payloadJson) {
         try {
             connexion = await pool.getConnection();
 
-            const [resultat] = await connexion.execute(
-                `INSERT INTO optgateway_webhook_events (
-                    event_id, event_type, payload_json, statut
-                 ) VALUES (?, ?, ?, 'recu')
-                 ON DUPLICATE KEY UPDATE
-                    id = LAST_INSERT_ID(id)`,
-                [eventId, typeEvenement.slice(0, 100), payloadJson]
-            );
+          `INSERT INTO optgateway_webhook_events (
+            event_id, event_type, reference_interne, payload_json, statut
+        ) VALUES (?, ?, ?, ?, 'recu')
+        ON DUPLICATE KEY UPDATE
+            id = LAST_INSERT_ID(id),
+    reference_interne = COALESCE(reference_interne, VALUES(reference_interne))`,
+[eventId, typeEvenement.slice(0, 100), referenceInterne, payloadJson]
 
             // LAST_INSERT_ID(id) renvoie aussi l'identifiant de la ligne existante
             // en cas de notification répétée (contrainte UNIQUE sur event_id).
@@ -715,6 +779,224 @@ async function enregistrerWebhookDurable(eventId, typeEvenement, payloadJson) {
     }
 
     throw derniereErreur || new Error("Impossible d'enregistrer le webhook dans MySQL.");
+}
+
+async function confirmerPaiementCommande({
+    referenceInterne,
+    referenceFournisseur,
+    fournisseur,
+    montantFC
+}) {
+    if (!referenceInterne || !referenceFournisseur || !fournisseur) {
+        throw new Error("Références de paiement de commande incomplètes.");
+    }
+
+    let connexion;
+    try {
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
+
+        const [references] = await connexion.execute(
+            `SELECT c.utilisateur_id
+             FROM paiements_commandes p
+             INNER JOIN commandes c ON c.id = p.commande_id
+             WHERE p.reference_interne = ?
+             LIMIT 1`,
+            [String(referenceInterne)]
+        );
+
+        if (references.length === 0) {
+            throw new Error("Référence de paiement de commande CLIC introuvable.");
+        }
+
+        // Même ordre de verrouillage que POST /api/orders.
+        await connexion.execute(
+            "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
+            [references[0].utilisateur_id]
+        );
+
+        const [lignes] = await connexion.execute(
+            `SELECT
+                p.id AS paiement_id,
+                p.commande_id,
+                p.montant_fc,
+                p.fournisseur,
+                p.reference_fournisseur,
+                p.statut AS paiement_statut,
+                c.statut AS commande_statut
+             FROM paiements_commandes p
+             INNER JOIN commandes c ON c.id = p.commande_id
+             WHERE p.reference_interne = ?
+             LIMIT 1
+             FOR UPDATE`,
+            [String(referenceInterne)]
+        );
+
+        const paiement = lignes[0];
+
+        if (Number(montantFC) !== Number(paiement.montant_fc)) {
+            throw new Error("Le montant confirmé par OPTgateway ne correspond pas au montant attendu par CLIC.");
+        }
+
+        if (paiement.paiement_statut === "confirme") {
+            if (
+                String(paiement.fournisseur || "") !== String(fournisseur).slice(0, 50) ||
+                String(paiement.reference_fournisseur || "") !== String(referenceFournisseur).slice(0, 190)
+            ) {
+                throw new Error("Cette référence CLIC a déjà été confirmée avec une autre référence fournisseur.");
+            }
+
+            await connexion.commit();
+            return {
+                success: true,
+                alreadyConfirmed: true,
+                commandeId: Number(paiement.commande_id)
+            };
+        }
+
+        if (
+            paiement.paiement_statut !== "en_attente" ||
+            paiement.commande_statut !== "en_attente"
+        ) {
+            throw new Error("Cette commande n'est plus dans un état permettant une confirmation de paiement.");
+        }
+
+        await connexion.execute(
+            `UPDATE paiements_commandes
+             SET fournisseur = ?,
+                 reference_fournisseur = ?,
+                 statut = 'confirme',
+                 date_confirmation = NOW()
+             WHERE id = ?`,
+            [
+                String(fournisseur).slice(0, 50),
+                String(referenceFournisseur).slice(0, 190),
+                paiement.paiement_id
+            ]
+        );
+
+        // C'est seulement ici que la commande devient visible pour Thor.
+        await connexion.execute(
+            `INSERT INTO taches_thor (commande_id, statut)
+             VALUES (?, 'en_attente')`,
+            [paiement.commande_id]
+        );
+
+        await connexion.execute(
+            `INSERT INTO evenements_commandes (
+                commande_id, acteur, ancien_statut, nouveau_statut, message
+             ) VALUES (?, 'api', 'en_attente', 'en_attente', ?)`,
+            [
+                paiement.commande_id,
+                "Paiement OPTgateway confirmé par webhook signé. Commande débloquée et tâche créée pour Thor."
+            ]
+        );
+
+        await connexion.commit();
+        return {
+            success: true,
+            alreadyConfirmed: false,
+            commandeId: Number(paiement.commande_id)
+        };
+
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+        throw error;
+    } finally {
+        if (connexion) connexion.release();
+    }
+}
+
+async function terminerPaiementCommande({ referenceInterne, statut, message }) {
+    if (!referenceInterne || !["echoue", "annule"].includes(statut)) {
+        throw new Error("Données de clôture du paiement de commande invalides.");
+    }
+
+    let connexion;
+    try {
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
+
+        const [references] = await connexion.execute(
+            `SELECT c.utilisateur_id
+             FROM paiements_commandes p
+             INNER JOIN commandes c ON c.id = p.commande_id
+             WHERE p.reference_interne = ?
+             LIMIT 1`,
+            [String(referenceInterne)]
+        );
+
+        if (references.length === 0) {
+            await connexion.rollback();
+            return { found: false };
+        }
+
+        await connexion.execute(
+            "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
+            [references[0].utilisateur_id]
+        );
+
+        const [lignes] = await connexion.execute(
+            `SELECT
+                p.id AS paiement_id,
+                p.commande_id,
+                p.statut AS paiement_statut,
+                c.statut AS commande_statut
+             FROM paiements_commandes p
+             INNER JOIN commandes c ON c.id = p.commande_id
+             WHERE p.reference_interne = ?
+             LIMIT 1
+             FOR UPDATE`,
+            [String(referenceInterne)]
+        );
+
+        const paiement = lignes[0];
+
+        // Un événement d'échec tardif ne peut jamais annuler un paiement confirmé.
+        if (paiement.paiement_statut !== "en_attente") {
+            await connexion.commit();
+            return { found: true, alreadyFinal: true, commandeId: Number(paiement.commande_id) };
+        }
+
+        if (paiement.commande_statut !== "en_attente") {
+            await connexion.commit();
+            return { found: true, alreadyFinal: true, commandeId: Number(paiement.commande_id) };
+        }
+
+        const messageFinal = String(message || "Paiement OPTgateway non abouti.").slice(0, 5000);
+
+        await connexion.execute(
+            `UPDATE paiements_commandes
+             SET statut = ?
+             WHERE id = ? AND statut = 'en_attente'`,
+            [statut, paiement.paiement_id]
+        );
+
+        await connexion.execute(
+            `UPDATE commandes
+             SET statut = 'echouee',
+                 message_resultat = ?,
+                 date_completion = NOW()
+             WHERE id = ? AND statut = 'en_attente'`,
+            [messageFinal, paiement.commande_id]
+        );
+
+        await connexion.execute(
+            `INSERT INTO evenements_commandes (
+                commande_id, acteur, ancien_statut, nouveau_statut, message
+             ) VALUES (?, 'api', 'en_attente', 'echouee', ?)`,
+            [paiement.commande_id, messageFinal]
+        );
+
+        await connexion.commit();
+        return { found: true, alreadyFinal: false, commandeId: Number(paiement.commande_id) };
+
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+        throw error;
+    } finally {
+        if (connexion) connexion.release();
+    }
 }
 
 // =====================================================
@@ -777,82 +1059,130 @@ async function traiterWebhookOptGateway(webhookRowId) {
         ]);
 
         if (evenementsPositifs.has(typeEvenement)) {
-            const referenceInterne = String(donnees.reference || "").trim();
-            const referenceFournisseur = String(
-                donnees.payment_id ||
-                (donnees.payment && donnees.payment.id) ||
-                donnees.id ||
-                evenement.id ||
-                lignes[0].event_id
-            ).trim();
-            const devise = String(donnees.currency || "").trim().toUpperCase();
-            const montantFC = Number(donnees.amount);
+    const referenceInterne = String(donnees.reference || "").trim();
+    const referenceFournisseur = String(
+        donnees.payment_id ||
+        (donnees.payment && donnees.payment.id) ||
+        donnees.id ||
+        evenement.id ||
+        lignes[0].event_id
+    ).trim();
+    const devise = String(donnees.currency || "").trim().toUpperCase();
+    const montantFC = Number(donnees.amount);
 
-            if (
-                !referenceInterne ||
-                !referenceFournisseur ||
-                devise !== "CDF" ||
-                !Number.isSafeInteger(montantFC) ||
-                montantFC <= 0
-            ) {
-                // Une confirmation positive signée mais incomplète doit rester
-                // visible en erreur pour diagnostic ; ne pas la classer ignorée.
-                throw new Error(
-                    `Données de paiement positives incomplètes ou invalides : reference=${Boolean(referenceInterne)}, devise=${devise || "absente"}, montant=${String(donnees.amount)}`
-                );
-            }
+    if (
+        !referenceInterne ||
+        !referenceFournisseur ||
+        devise !== "CDF" ||
+        !Number.isSafeInteger(montantFC) ||
+        montantFC <= 0
+    ) {
+        throw new Error(
+            `Données de paiement positives incomplètes ou invalides : référence=${Boolean(referenceInterne)}, devise=${devise || "absente"}, montant=${String(donnees.amount)}`
+        );
+    }
 
-            const resultat = await abonnementService.confirmerPaiementAbonnement({
-                referenceInterne,
-                referenceFournisseur,
-                fournisseur: "optgateway",
-                montantFC
-            });
+    const [paiementsCommandes] = await pool.execute(
+        `SELECT id
+         FROM paiements_commandes
+         WHERE reference_interne = ?
+         LIMIT 1`,
+        [referenceInterne]
+    );
 
-            await pool.execute(
-                `UPDATE optgateway_webhook_events
-                 SET statut = 'traite', date_traitement = NOW(), derniere_erreur = NULL
-                 WHERE id = ?`,
-                [webhookRowId]
-            );
+    let resultat;
+    let resumeConfirmation;
 
-            console.log(
-                `[OPTGATEWAY WEBHOOK] Abonnement #${resultat.abonnementId} confirmé` +
-                `${resultat.alreadyConfirmed ? " (événement positif répété)" : ""} par ${typeEvenement}.`
-            );
-            return;
-        }
+    if (paiementsCommandes.length > 0) {
+        resultat = await confirmerPaiementCommande({
+            referenceInterne,
+            referenceFournisseur,
+            fournisseur: "optgateway",
+            montantFC
+        });
+
+        resumeConfirmation =
+            `Commande #${resultat.commandeId} confirmée` +
+            `${resultat.alreadyConfirmed ? " (événement positif répété)" : " ; tâche créée pour Thor"}.`;
+    } else {
+        // Conserver le parcours des abonnements déjà intégré.
+        resultat = await abonnementService.confirmerPaiementAbonnement({
+            referenceInterne,
+            referenceFournisseur,
+            fournisseur: "optgateway",
+            montantFC
+        });
+
+        resumeConfirmation =
+            `Abonnement #${resultat.abonnementId} confirmé` +
+            `${resultat.alreadyConfirmed ? " (événement positif répété)" : ""}.`;
+    }
+
+    await pool.execute(
+        `UPDATE optgateway_webhook_events
+         SET statut = 'traite', date_traitement = NOW(), derniere_erreur = NULL
+         WHERE id = ?`,
+        [webhookRowId]
+    );
+
+    console.log(`[OPTGATEWAY WEBHOOK] ${resumeConfirmation} Événement : ${typeEvenement}.`);
+    return;
+}
 
         if (evenementsAnnules.has(typeEvenement) || evenementsEchoues.has(typeEvenement)) {
-            const referenceInterne = String(donnees.reference || "").trim();
-            if (!referenceInterne) {
-                throw new Error(`Référence CLIC absente de l'événement ${typeEvenement}.`);
-            }
+    const referenceInterne = String(donnees.reference || "").trim();
 
-            const statutFinal = evenementsAnnules.has(typeEvenement)
-                ? "annule"
-                : "echoue";
+    if (!referenceInterne) {
+        throw new Error(`Référence CLIC absente de l'événement ${typeEvenement}.`);
+    }
 
-            const resultat = await abonnementService.terminerDemandePaiementAbonnement({
-                referenceInterne,
-                statut: statutFinal
-            });
+    const statutFinal = evenementsAnnules.has(typeEvenement)
+        ? "annule"
+        : "echoue";
 
-            await pool.execute(
-                `UPDATE optgateway_webhook_events
-                 SET statut = ?, date_traitement = NOW(), derniere_erreur = NULL
-                 WHERE id = ?`,
-                [resultat.found ? "traite" : "ignore", webhookRowId]
-            );
+    const [paiementsCommandes] = await pool.execute(
+        `SELECT id
+         FROM paiements_commandes
+         WHERE reference_interne = ?
+         LIMIT 1`,
+        [referenceInterne]
+    );
 
-            console.log(
-                `[OPTGATEWAY WEBHOOK] ${typeEvenement} : ` +
-                (resultat.found
-                    ? `demande CLIC #${resultat.abonnementId} clôturée (${statutFinal}).`
-                    : "aucune demande d'abonnement CLIC correspondante.")
-            );
-            return;
-        }
+    let resultat;
+    let libellePaiement;
+
+    if (paiementsCommandes.length > 0) {
+        resultat = await terminerPaiementCommande({
+            referenceInterne,
+            statut: statutFinal,
+            message: `Paiement OPTgateway non abouti : ${typeEvenement}.`
+        });
+        libellePaiement = `commande #${resultat.commandeId}`;
+    } else {
+        // Préserver la clôture des demandes d'abonnement déjà intégrées.
+        resultat = await abonnementService.terminerDemandePaiementAbonnement({
+            referenceInterne,
+            statut: statutFinal
+        });
+        libellePaiement = `abonnement #${resultat.abonnementId}`;
+    }
+
+    await pool.execute(
+        `UPDATE optgateway_webhook_events
+         SET statut = ?, date_traitement = NOW(), derniere_erreur = NULL
+         WHERE id = ?`,
+        [resultat.found ? "traite" : "ignore", webhookRowId]
+    );
+
+    console.log(
+        `[OPTGATEWAY WEBHOOK] ${typeEvenement} : ` +
+        (resultat.found
+            ? `${libellePaiement} reconnu` +
+              `${resultat.alreadyFinal ? " ; état final déjà fixé, aucune modification." : ` clôturé (${statutFinal}).`}`
+            : "aucun paiement CLIC correspondant.")
+    );
+    return;
+}
 
         if (typeEvenement === "payment.review_required") {
             // OPTGateway examine encore le paiement : ne pas activer et ne pas
@@ -1030,15 +1360,19 @@ app.post("/webhooks/optgateway", async (req, res) => {
         `[OPTGATEWAY WEBHOOK] Notification signée reçue : ${typeEvenement}; id=${eventId}.`
     );
 
+    const donneesWebhook = evenement.data && typeof evenement.data === "object"
+    ? evenement.data
+    : {};
+
+    const referenceInterneWebhook = String(donneesWebhook.reference || "").trim() || null;
+
     try {
-        // La table est déjà migrée en production. Ne pas déclencher ici
-        // l'initialisation générale (catalogue, préférences, SDK, etc.).
-        // L'événement doit seulement être écrit durablement dans la file.
-        const enregistrement = await enregistrerWebhookDurable(
-            eventId,
-            typeEvenement,
-            req.body.toString("utf8")
-        );
+    const enregistrement = await enregistrerWebhookDurable(
+    eventId,
+    typeEvenement,
+    req.body.toString("utf8"),
+    referenceInterneWebhook
+);
 
         // Le traitement métier est idempotent : même un doublon peut être
         // planifié ; la mise à jour conditionnelle empêchera le double traitement.
@@ -2320,6 +2654,114 @@ app.get("/api/offers", async (req, res) => {
     }
 });
 
+function obtenirConfigurationCheckoutCommande(montantFC) {
+    const client = optgateway;
+
+    if (!client || typeof client.checkout?.sessions?.create !== "function") {
+        return {
+            erreur: "Le service de paiement OPTgateway n'est pas initialisé. Vérifiez OPTGATEWAY_KEY et le chargement du SDK."
+        };
+    }
+
+    const urlRetourBrute = String(
+        process.env.OPTGATEWAY_RETURN_URL ||
+        String(process.env.FRONTEND_ORIGINS || "").split(",")[0] ||
+        ""
+    ).trim();
+
+    let urlRetour;
+    try {
+        urlRetour = new URL(urlRetourBrute);
+    } catch (_) {
+        return { erreur: "OPTGATEWAY_RETURN_URL doit être une URL absolue valide vers la page CLIC qui charge app.js." };
+    }
+
+    const estProduction =
+        process.env.NODE_ENV === "production" ||
+        process.env.VERCEL_ENV === "production";
+
+    if (
+        !["https:", "http:"].includes(urlRetour.protocol) ||
+        (estProduction && urlRetour.protocol !== "https:")
+    ) {
+        return { erreur: "L'URL de retour OPTgateway doit utiliser HTTPS en production." };
+    }
+
+    if (!ORIGINES_AUTORISEES.has(urlRetour.origin)) {
+        return { erreur: "L'origine de OPTGATEWAY_RETURN_URL doit également figurer dans FRONTEND_ORIGINS." };
+    }
+
+    const methodesAutorisees = new Set([
+        "illicocash",
+        "mobile_money",
+        "card",
+        "pepele"
+    ]);
+
+    const methodesConfigurees = String(process.env.OPTGATEWAY_METHODS || "")
+        .split(",")
+        .map(item => item.trim().toLowerCase())
+        .filter(Boolean);
+
+    if (
+        methodesConfigurees.length === 0 ||
+        methodesConfigurees.some(item => !methodesAutorisees.has(item))
+    ) {
+        return {
+            erreur: "Configurez OPTGATEWAY_METHODS avec les moyens actifs sur votre compte : illicocash, mobile_money, card et/ou pepele."
+        };
+    }
+
+    // Sous 1 000 CDF, seuls les moyens sans ce minimum sont proposés.
+    // Dans la configuration CLIC existante, il s'agit de Pepele Mobile.
+    const methods = Number(montantFC) < 1000
+        ? methodesConfigurees.filter(item => item === "pepele")
+        : methodesConfigurees;
+
+    if (methods.length === 0) {
+        return {
+            erreur: `Le montant de ${montantFC} CDF est inférieur au minimum des moyens de paiement configurés. Activez pepele pour ces petites offres.`,
+            code: "MONTANT_SOUS_MINIMUM_OPTGATEWAY"
+        };
+    }
+
+    const urlAnnulationBrute = String(process.env.OPTGATEWAY_CANCEL_URL || "").trim();
+    let cancelUrl = null;
+
+    if (urlAnnulationBrute) {
+        try {
+            const urlAnnulation = new URL(urlAnnulationBrute);
+            if (
+                !["https:", "http:"].includes(urlAnnulation.protocol) ||
+                (estProduction && urlAnnulation.protocol !== "https:")
+            ) {
+                return { erreur: "OPTGATEWAY_CANCEL_URL doit utiliser HTTPS en production." };
+            }
+            if (!ORIGINES_AUTORISEES.has(urlAnnulation.origin)) {
+                return { erreur: "L'origine de OPTGATEWAY_CANCEL_URL doit figurer dans FRONTEND_ORIGINS." };
+            }
+            cancelUrl = urlAnnulation.toString();
+        } catch (_) {
+            return { erreur: "OPTGATEWAY_CANCEL_URL doit contenir une URL absolue valide." };
+        }
+    }
+
+    return {
+        client,
+        returnUrl: urlRetour.toString(),
+        cancelUrl,
+        methods
+    };
+}
+
+function construireURLRetourCommande(urlBase, referenceCommande, annulee = false) {
+    const url = new URL(urlBase);
+    url.searchParams.set("clic_order", referenceCommande);
+    url.searchParams.set("clic_payment_return", "1");
+    if (annulee) url.searchParams.set("clic_cancel", "1");
+    return url.toString();
+}
+
 // =====================================================
 // 8. POST /api/orders
 // Enregistrer une commande dans commandes, taches_thor
@@ -2328,7 +2770,7 @@ app.get("/api/offers", async (req, res) => {
 // =====================================================
 
 app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async (req, res) => {
-    console.log("\n[API] Nouvelle commande reçue.");
+    console.log("\n[API] Nouvelle commande avec paiement requis reçue.");
 
     const telephoneBrut = String(req.body.phone || "");
     let telephone = telephoneBrut.replace(/\D/g, "");
@@ -2361,10 +2803,14 @@ app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async
     }
 
     let connexion;
+    let commandeId;
+    let referencePublique;
+    let referencePaiement;
+    let offre;
+    let prixVente;
+    let configurationCheckout;
 
     try {
-        // Le serveur récupère le vrai montant et le vrai prix
-        // depuis MySQL. Il ne fait pas confiance au montant du navigateur.
         const [lignesOffre] = await pool.execute(
             `SELECT
                 o.id AS offre_id,
@@ -2395,12 +2841,18 @@ app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async
             });
         }
 
-        const offre = lignesOffre[0];
+        offre = lignesOffre[0];
         const montantOperateur = Number(offre.montant_operateur);
-        const prixVente = Number(offre.prix_vente_fc);
+        prixVente = Number(offre.prix_vente_fc);
 
-        // Vérifier la configuration USSD avant d'enregistrer la commande.
-        // La chaîne produite n'est jamais enregistrée dans MySQL ni journalisée.
+        if (!Number.isSafeInteger(prixVente) || prixVente <= 0) {
+            return res.status(422).json({
+                success: false,
+                message: "Le prix de cette offre ne permet pas de créer un paiement CDF valide."
+            });
+        }
+
+        // Refuser avant paiement une offre dont la configuration USSD est absente.
         try {
             construireUSSD(
                 offre.code_reseau,
@@ -2409,137 +2861,315 @@ app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async
                 montantOperateur
             );
         } catch (error) {
-            return res.status(501).json({
+            return res.status(501).json({ success: false, message: error.message });
+        }
+
+        // Vérifier l'accès OPTgateway avant de créer une commande en base.
+        configurationCheckout = obtenirConfigurationCheckoutCommande(prixVente);
+        if (configurationCheckout.erreur) {
+            const code = configurationCheckout.code || "OPTGATEWAY_NOT_CONFIGURED";
+            return res.status(code === "MONTANT_SOUS_MINIMUM_OPTGATEWAY" ? 422 : 503).json({
                 success: false,
-                message: error.message
+                code,
+                message: configurationCheckout.erreur
             });
         }
 
-        const referencePublique = crypto.randomUUID();
-connexion = await pool.getConnection();
-await connexion.beginTransaction();
+        referencePublique = crypto.randomUUID();
+        referencePaiement = crypto.randomUUID();
 
-// Sérialiser les commandes et les souscriptions de ce même compte.
-await connexion.execute(
-    "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
-    [req.utilisateur.id]
-);
-
-const abonnementActif = await abonnementService.obtenirAbonnementActif(
-    connexion,
-    req.utilisateur.id,
-    true
-);
-
-let modeAchat = "vente_unique";
-let abonnementId = null;
-
-if (abonnementActif) {
-    // Une formule active autorise les achats répétés jusqu'à date_fin.
-    modeAchat = "abonnement";
-    abonnementId = Number(abonnementActif.id);
-} else {
-    // Sans formule active : une même offre ne peut être achetée qu'une fois
-    // par jour civil de Kinshasa. Les commandes échouées ne consomment pas
-    // le droit quotidien ; les commandes en attente/en cours le réservent.
-    const dejaAchetee = await abonnementService.achatUniqueDejaEffectue(
-        connexion,
-        req.utilisateur.id,
-        offre.offre_id
-    );
-
-    if (dejaAchetee) {
-        await connexion.rollback();
-        return res.status(409).json({
-            success: false,
-            code: "OFFRE_DEJA_ACHETEE_AUJOURDHUI",
-            message: "Vous avez déjà acheté cette offre aujourd'hui. Sans abonnement, une même offre est limitée à un achat par jour. Pour effectuer plusieurs achats le même jour, une formule PEPELE ou SELEKELE doit être active après confirmation du paiement."
-        });
-    }
-}
-
-const [resultatInsertion] = await connexion.execute(
-    `INSERT INTO commandes (
-        reference_publique,
-        utilisateur_id,
-        beneficiaire_id,
-        telephone_destinataire,
-        reseau_id,
-        offre_id,
-        code_offre_enregistre,
-        type_offre_id,
-        montant_operateur,
-        prix_vente_fc,
-        mode_achat,
-        abonnement_id,
-        statut
-    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'en_attente')`,
-    [
-        referencePublique,
-        req.utilisateur.id,
-        telephone,
-        offre.reseau_id,
-        offre.offre_id,
-        offre.code_offre,
-        offre.type_offre_id,
-        montantOperateur,
-        prixVente,
-        modeAchat,
-        abonnementId
-    ]
-);
-
-        const commandeId = resultatInsertion.insertId;
+        connexion = await pool.getConnection();
+        await connexion.beginTransaction();
 
         await connexion.execute(
-            `INSERT INTO taches_thor (commande_id, statut)
-             VALUES (?, 'en_attente')`,
-            [commandeId]
+            "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
+            [req.utilisateur.id]
         );
 
+        const abonnementActif = await abonnementService.obtenirAbonnementActif(
+            connexion,
+            req.utilisateur.id,
+            true
+        );
+
+        let modeAchat = "vente_unique";
+        let abonnementId = null;
+
+        if (abonnementActif) {
+            modeAchat = "abonnement";
+            abonnementId = Number(abonnementActif.id);
+        } else {
+            const dejaAchetee = await abonnementService.achatUniqueDejaEffectue(
+                connexion,
+                req.utilisateur.id,
+                offre.offre_id
+            );
+
+            if (dejaAchetee) {
+                await connexion.rollback();
+                return res.status(409).json({
+                    success: false,
+                    code: "OFFRE_DEJA_ACHETEE_AUJOURDHUI",
+                    message: "Vous avez déjà acheté cette offre aujourd'hui. Sans abonnement, une même offre est limitée à un achat par jour. Pour effectuer plusieurs achats le même jour, une formule PEPELE ou SELEKELE doit être active après confirmation du paiement."
+                });
+            }
+        }
+
+        const [resultatInsertion] = await connexion.execute(
+            `INSERT INTO commandes (
+                reference_publique,
+                utilisateur_id,
+                beneficiaire_id,
+                telephone_destinataire,
+                reseau_id,
+                offre_id,
+                code_offre_enregistre,
+                type_offre_id,
+                montant_operateur,
+                prix_vente_fc,
+                mode_achat,
+                abonnement_id,
+                statut
+            ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'en_attente')`,
+            [
+                referencePublique,
+                req.utilisateur.id,
+                telephone,
+                offre.reseau_id,
+                offre.offre_id,
+                offre.code_offre,
+                offre.type_offre_id,
+                montantOperateur,
+                prixVente,
+                modeAchat,
+                abonnementId
+            ]
+        );
+
+        commandeId = Number(resultatInsertion.insertId);
+
+        await connexion.execute(
+            `INSERT INTO paiements_commandes (
+                commande_id, reference_interne, montant_fc, statut
+             ) VALUES (?, ?, ?, 'en_attente')`,
+            [commandeId, referencePaiement, prixVente]
+        );
+
+        // Important : aucune insertion dans taches_thor ici.
         await connexion.execute(
             `INSERT INTO evenements_commandes (
-                commande_id,
-                acteur,
-                ancien_statut,
-                nouveau_statut,
-                message
-            ) VALUES (?, 'api', NULL, 'en_attente', ?)`,
-            [commandeId, "Commande créée et enregistrée dans la base de données."]
+                commande_id, acteur, ancien_statut, nouveau_statut, message
+             ) VALUES (?, 'api', NULL, 'en_attente', ?)`,
+            [commandeId, "Commande créée. En attente de confirmation du paiement OPTgateway ; aucune tâche Thor n'est disponible."]
         );
 
         await connexion.commit();
 
-        console.log(
-            `[COMMANDE] #${commandeId} enregistrée — ${offre.code_reseau} / ` +
-            `${offre.code_type} / offre ${offre.code_offre}.`
+    } catch (error) {
+        if (connexion) await connexion.rollback();
+        console.error("[ERREUR] POST /api/orders — création SQL :", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Impossible d'enregistrer la commande et sa demande de paiement."
+        });
+    } finally {
+        if (connexion) connexion.release();
+    }
+
+    // La commande et sa référence de paiement existent déjà avant l'appel réseau.
+    // Un webhook très rapide pourra donc toujours retrouver la commande.
+    try {
+        const donneesSession = {
+            amount: String(prixVente),
+            currency: "CDF",
+            reference: referencePaiement,
+            description: `Recharge CLIC ${offre.code_reseau} - ${offre.code_offre}`,
+            methods: configurationCheckout.methods,
+            return_url: construireURLRetourCommande(
+                configurationCheckout.returnUrl,
+                referencePublique,
+                false
+            ),
+            metadata: {
+                application: "CLIC",
+                type: "order",
+                order_id: String(commandeId),
+                order_reference: referencePublique
+            }
+        };
+
+        if (configurationCheckout.cancelUrl) {
+            donneesSession.cancel_url = construireURLRetourCommande(
+                configurationCheckout.cancelUrl,
+                referencePublique,
+                true
+            );
+        }
+
+        const session = await configurationCheckout.client.checkout.sessions.create(
+            donneesSession
         );
+
+        const checkoutUrl = String(session?.url || "").trim();
+        const sessionId = String(session?.id || "").trim();
+
+        if (!checkoutUrl || !sessionId) {
+            throw new Error("OPTgateway n'a pas retourné l'identifiant et l'URL de la session de paiement.");
+        }
+
+        const urlSession = new URL(checkoutUrl);
+        if (urlSession.protocol !== "https:") {
+            throw new Error("L'URL de paiement OPTgateway doit utiliser HTTPS.");
+        }
+
+        // session_id sert au diagnostic, mais ne conditionne pas le paiement :
+        // si son enregistrement échoue, le lien de paiement reste utilisable.
+        try {
+            await pool.execute(
+                `UPDATE paiements_commandes
+                 SET session_id = ?
+                 WHERE reference_interne = ?`,
+                [sessionId, referencePaiement]
+            );
+        } catch (erreurSessionId) {
+            console.error(
+                `[OPTGATEWAY] Session créée pour la commande #${commandeId}, mais son identifiant n'a pas pu être sauvegardé :`,
+                erreurSessionId.message
+            );
+        }
+
+        console.log(`[COMMANDE] #${commandeId} enregistrée ; session OPTgateway créée. Tâche Thor non encore créée.`);
 
         return res.status(201).json({
             success: true,
-            message: "Commande enregistrée avec succès.",
+            message: "Commande enregistrée. Le paiement est obligatoire avant toute recharge.",
             order: {
-                id: Number(commandeId),
+                id: commandeId,
                 publicId: referencePublique,
-                status: "pending"
+                status: "awaiting_payment"
+            },
+            payment: {
+                referenceInterne: referencePaiement,
+                amountFC: prixVente,
+                status: "pending",
+                provider: "optgateway",
+                sessionId,
+                checkoutUrl
             }
         });
 
     } catch (error) {
-        if (connexion) {
-            await connexion.rollback();
+        console.error("[OPTGATEWAY] Création de session de paiement impossible :", error.message);
+
+        try {
+            await terminerPaiementCommande({
+                referenceInterne: referencePaiement,
+                statut: "echoue",
+                message: "La session de paiement OPTgateway n'a pas pu être créée. Veuillez recommencer la commande."
+            });
+        } catch (erreurCloture) {
+            console.error("[OPTGATEWAY] Impossible de clôturer la commande après échec du checkout :", erreurCloture.message);
         }
 
-        console.error("[ERREUR] POST /api/orders :", error.message);
-        return res.status(500).json({
+        return res.status(502).json({
             success: false,
-            message: "Erreur interne lors de l'enregistrement de la commande."
+            code: "OPTGATEWAY_CHECKOUT_FAILED",
+            message: "OPTgateway n'a pas pu créer la session de paiement. La commande n'a pas été transmise à Thor. Veuillez réessayer."
         });
-
-    } finally {
-        if (connexion) connexion.release();
     }
 });
+
+app.post(
+    "/api/webhooks/optgateway/status",
+    verifierOrigineNavigateur,
+    exigerAuthentification,
+    async (req, res) => {
+        const orderReference = String(req.body.orderReference || "").trim();
+
+        if (!/^[0-9a-f-]{36}$/i.test(orderReference)) {
+            return res.status(400).json({
+                success: false,
+                message: "La référence publique de commande est invalide."
+            });
+        }
+
+        try {
+            const [lignes] = await pool.execute(
+                `SELECT
+                    c.id,
+                    c.reference_publique,
+                    c.statut AS commande_statut,
+                    p.montant_fc,
+                    p.statut AS paiement_statut,
+                    p.date_confirmation,
+                    p.session_id,
+                    w.event_id AS webhook_event_id,
+                    w.event_type AS webhook_event_type,
+                    w.statut AS webhook_statut,
+                    w.date_reception AS webhook_date_reception
+                 FROM commandes c
+                 INNER JOIN paiements_commandes p
+                    ON p.commande_id = c.id
+                 LEFT JOIN (
+                    SELECT reference_interne, MAX(id) AS webhook_id
+                    FROM optgateway_webhook_events
+                    WHERE reference_interne IS NOT NULL
+                    GROUP BY reference_interne
+                 ) dernier
+                    ON dernier.reference_interne = p.reference_interne
+                 LEFT JOIN optgateway_webhook_events w
+                    ON w.id = dernier.webhook_id
+                 WHERE c.reference_publique = ?
+                   AND c.utilisateur_id = ?
+                 LIMIT 1`,
+                [orderReference, req.utilisateur.id]
+            );
+
+            if (lignes.length === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Commande ou paiement introuvable pour ce compte."
+                });
+            }
+
+            const ligne = lignes[0];
+            const statutsPaiement = {
+                en_attente: "pending",
+                confirme: "paid",
+                echoue: "failed",
+                annule: "cancelled"
+            };
+
+            return res.json({
+                success: true,
+                order: {
+                    id: Number(ligne.id),
+                    publicId: ligne.reference_publique,
+                    status: STATUTS_API[ligne.commande_statut] || ligne.commande_statut
+                },
+                payment: {
+                    status: statutsPaiement[ligne.paiement_statut] || ligne.paiement_statut,
+                    amountFC: Number(ligne.montant_fc),
+                    confirmedAt: convertirDateISO(ligne.date_confirmation)
+                },
+                webhook: {
+                    notified: Boolean(ligne.webhook_event_id),
+                    eventId: ligne.webhook_event_id || null,
+                    eventType: ligne.webhook_event_type || null,
+                    processingStatus: ligne.webhook_statut || null,
+                    receivedAt: convertirDateISO(ligne.webhook_date_reception)
+                }
+            });
+
+        } catch (error) {
+            console.error("[OPTGATEWAY] Vérification de notification impossible :", error.message);
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de vérifier la notification OPTgateway."
+            });
+        }
+    }
+);
 
 // =====================================================
 // 9. GET /api/orders
@@ -2593,6 +3223,9 @@ app.get("/api/thor/orders", exigerThor, async (req, res) => {
                 t.code AS code_type
              FROM commandes c
              INNER JOIN taches_thor tt ON tt.commande_id = c.id
+             INNER JOIN paiements_commandes pc
+                    ON pc.commande_id = c.id
+                AND pc.statut = 'confirme'
              INNER JOIN reseaux r ON r.id = c.reseau_id
              INNER JOIN types_offres t ON t.id = c.type_offre_id
              WHERE c.statut = 'en_attente'
@@ -2946,6 +3579,7 @@ function afficherRoutesDemarrage() {
     console.log("GET  /webhooks/optgateway (vérification de routage)");
     console.log("POST /webhooks/optgateway (signature vérifiée, file durable, réponse 200 rapide)");
     console.log("GET  /api/health");
+    console.log("POST /api/webhooks/optgateway/status (session CLIC requise)");
     console.log("=========================================\n");
 }
 
