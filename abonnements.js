@@ -677,6 +677,12 @@ function creerModuleAbonnements({
             [utilisateurId]
         );
 
+        // L'état métier d'un abonnement dépend des tables d'abonnements et de
+        // paiements, pas de la table d'archive des webhooks. Cette dernière est
+        // facultative pour l'affichage : une migration incomplète de
+        // optgateway_webhook_events ne doit pas rendre illisible un abonnement.
+        // La confirmation réelle reste enregistrée dans paiements_abonnements
+        // par le traitement du webhook avant l'activation.
         const [lignes] = await pool.execute(
             `SELECT
                 a.id, a.utilisateur_id, a.reference_publique,
@@ -685,27 +691,19 @@ function creerModuleAbonnements({
                 p.statut AS paiement_statut,
                 p.reference_interne AS reference_paiement,
                 p.date_confirmation AS date_confirmation_paiement,
-                w.event_id AS webhook_event_id,
-                w.event_type AS webhook_event_type,
-                w.statut AS webhook_statut,
-                w.date_reception AS webhook_date_reception
+                NULL AS webhook_event_id,
+                NULL AS webhook_event_type,
+                NULL AS webhook_statut,
+                NULL AS webhook_date_reception
              FROM abonnements_utilisateurs a
+             LEFT JOIN (
+                SELECT abonnement_id, MAX(id) AS dernier_paiement_id
+                FROM paiements_abonnements
+                GROUP BY abonnement_id
+             ) dernier_paiement
+                ON dernier_paiement.abonnement_id = a.id
              LEFT JOIN paiements_abonnements p
-                ON p.id = (
-                    SELECT p2.id
-                    FROM paiements_abonnements p2
-                    WHERE p2.abonnement_id = a.id
-                    ORDER BY p2.id DESC
-                    LIMIT 1
-                )
-             LEFT JOIN optgateway_webhook_events w
-                ON w.id = (
-                    SELECT w2.id
-                    FROM optgateway_webhook_events w2
-                    WHERE w2.reference_interne = p.reference_interne
-                    ORDER BY w2.id DESC
-                    LIMIT 1
-                )
+                ON p.id = dernier_paiement.dernier_paiement_id
              WHERE a.utilisateur_id = ?
              ORDER BY a.id DESC
              LIMIT 12`,
@@ -735,7 +733,13 @@ function creerModuleAbonnements({
             const etat = await obtenirEtatAbonnement(req.utilisateur.id);
             return res.json({ success: true, ...etat });
         } catch (error) {
-            console.error("[ABONNEMENTS] Lecture impossible :", error.message);
+            console.error("[ABONNEMENTS] Lecture impossible :", {
+                message: error.message || "Erreur inconnue",
+                code: error.code || "UNKNOWN",
+                errno: error.errno || null,
+                sqlState: error.sqlState || null,
+                sqlMessage: error.sqlMessage || null
+            });
             return res.status(500).json({
                 success: false,
                 message: "Impossible de consulter vos abonnements."
