@@ -1833,12 +1833,8 @@ app.post("/api/beneficiaries", verifierOrigineNavigateur, exigerAuthentification
         connexion = await pool.getConnection();
         await connexion.beginTransaction();
 
-        if (favorite) {
-            await connexion.execute(
-                "UPDATE beneficiaires SET est_favori = FALSE WHERE utilisateur_id = ?",
-                [req.utilisateur.id]
-            );
-        }
+        // Plusieurs bénéficiaires peuvent être favoris simultanément.
+        // On conserve donc les favoris déjà définis pour ce compte.
 
         const [creation] = await connexion.execute(
             `INSERT INTO beneficiaires (
@@ -1923,14 +1919,8 @@ app.put("/api/beneficiaries/:id", verifierOrigineNavigateur, exigerAuthentificat
             });
         }
 
-        if (favorite) {
-            await connexion.execute(
-                `UPDATE beneficiaires
-                 SET est_favori = FALSE
-                 WHERE utilisateur_id = ? AND id <> ?`,
-                [req.utilisateur.id, id]
-            );
-        }
+        // La modification du favori ne doit concerner que ce bénéficiaire.
+        // Les autres numéros favoris du compte restent inchangés.
 
         await connexion.execute(
             `UPDATE beneficiaires
