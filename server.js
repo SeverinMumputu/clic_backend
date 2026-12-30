@@ -515,7 +515,6 @@ async function initialiserTableWebhookOptgateway() {
          WHERE TABLE_SCHEMA = DATABASE()
            AND TABLE_NAME = 'optgateway_webhook_events'
            AND INDEX_NAME = 'idx_optgateway_webhook_reference'`
-           `reference_interne VARCHAR(190) NULL`
     );
 
     if (index.length === 0) {
