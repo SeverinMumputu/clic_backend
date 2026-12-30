@@ -178,7 +178,7 @@ function creerModuleAbonnements({
 
     if (["expired", "cancelled", "canceled"].includes(statutSession)) {
         const erreur = new Error(
-            "Cette session OPTgateway a expiré ou a été annulée. Attendez la notification de clôture puis créez une nouvelle demande."
+            "La session OPTgateway précédente est expirée ou annulée. CLIC va créer une nouvelle tentative de paiement."
         );
         erreur.code = "OPTGATEWAY_SESSION_CLOSED";
         throw erreur;
@@ -220,24 +220,211 @@ function creerModuleAbonnements({
         try {
             connexion = await pool.getConnection();
             await connexion.beginTransaction();
-            await connexion.execute(
-                `UPDATE paiements_abonnements
-                 SET fournisseur = 'optgateway', statut = 'echoue'
-                 WHERE reference_interne = ? AND statut = 'en_attente'`,
-                [referencePaiement]
+
+            const [references] = await connexion.execute(
+                `SELECT a.utilisateur_id
+                 FROM paiements_abonnements p
+                 INNER JOIN abonnements_utilisateurs a ON a.id = p.abonnement_id
+                 WHERE p.reference_interne = ? AND a.id = ?
+                 LIMIT 1`,
+                [referencePaiement, abonnementId]
             );
+
+            if (references.length === 0) {
+                await connexion.commit();
+                return;
+            }
+
             await connexion.execute(
-                `UPDATE abonnements_utilisateurs
-                 SET statut = 'paiement_echoue'
-                 WHERE id = ? AND statut = 'en_attente_paiement'`,
+                "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
+                [references[0].utilisateur_id]
+            );
+
+            const [paiements] = await connexion.execute(
+                `SELECT id, statut
+                 FROM paiements_abonnements
+                 WHERE abonnement_id = ? AND reference_interne = ?
+                 LIMIT 1 FOR UPDATE`,
+                [abonnementId, referencePaiement]
+            );
+
+            if (paiements.length > 0 && paiements[0].statut !== "confirme") {
+                await connexion.execute(
+                    `UPDATE paiements_abonnements
+                     SET fournisseur = 'optgateway', statut = 'echoue'
+                     WHERE id = ? AND statut = 'en_attente'`,
+                    [paiements[0].id]
+                );
+            }
+
+            const [attentes] = await connexion.execute(
+                `SELECT id
+                 FROM paiements_abonnements
+                 WHERE abonnement_id = ? AND statut = 'en_attente'
+                 LIMIT 1 FOR UPDATE`,
                 [abonnementId]
             );
+
+            if (attentes.length === 0) {
+                await connexion.execute(
+                    `UPDATE abonnements_utilisateurs
+                     SET statut = 'paiement_echoue'
+                     WHERE id = ?
+                       AND statut IN ('en_attente_paiement', 'paiement_echoue', 'annule')`,
+                    [abonnementId]
+                );
+            }
+
             await connexion.commit();
         } catch (error) {
             if (connexion) await connexion.rollback();
-            console.error("[ABONNEMENTS] Impossible de clôturer la demande après échec OPTgateway :", error.message);
+            console.error("[ABONNEMENTS] Impossible de clôturer la tentative OPTgateway :", error.message);
         } finally {
             if (connexion) connexion.release();
+        }
+    }
+
+    // Crée un nouvel essai de paiement avec une NOUVELLE référence OPTgateway.
+    // Une référence déjà utilisée renvoie toujours la même session chez OPTgateway ;
+    // elle ne doit donc jamais être réutilisée après expiration/annulation.
+    async function creerNouvelleTentativePaiement({
+        utilisateurId,
+        abonnementId,
+        montantFC,
+        referenceAClore = null
+    }) {
+        let connexion;
+        try {
+            connexion = await pool.getConnection();
+            await connexion.beginTransaction();
+
+            await connexion.execute(
+                "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
+                [utilisateurId]
+            );
+
+            const [abonnements] = await connexion.execute(
+                `SELECT id, statut
+                 FROM abonnements_utilisateurs
+                 WHERE id = ? AND utilisateur_id = ?
+                 LIMIT 1 FOR UPDATE`,
+                [abonnementId, utilisateurId]
+            );
+
+            if (abonnements.length === 0) {
+                throw new Error("Demande de souscription introuvable pour ce compte.");
+            }
+
+            if (["actif", "expire"].includes(abonnements[0].statut)) {
+                throw new Error("Cette formule n'accepte plus de nouvelle tentative de paiement.");
+            }
+
+            if (referenceAClore) {
+                await connexion.execute(
+                    `UPDATE paiements_abonnements
+                     SET statut = 'annule'
+                     WHERE abonnement_id = ?
+                       AND reference_interne = ?
+                       AND statut = 'en_attente'`,
+                    [abonnementId, referenceAClore]
+                );
+            }
+
+            // Si une autre tentative est déjà ouverte, la réutiliser plutôt que
+            // créer plusieurs sessions payables en parallèle pour la même formule.
+            const [tentativesOuvertes] = await connexion.execute(
+                `SELECT reference_interne
+                 FROM paiements_abonnements
+                 WHERE abonnement_id = ? AND statut = 'en_attente'
+                 ORDER BY id DESC
+                 LIMIT 1 FOR UPDATE`,
+                [abonnementId]
+            );
+
+            if (tentativesOuvertes.length > 0) {
+                await connexion.commit();
+                return {
+                    referencePaiement: tentativesOuvertes[0].reference_interne,
+                    reused: true
+                };
+            }
+
+            const nouvelleReference = crypto.randomUUID();
+
+            await connexion.execute(
+                `INSERT INTO paiements_abonnements (
+                    abonnement_id, reference_interne, montant_fc, statut
+                 ) VALUES (?, ?, ?, 'en_attente')`,
+                [abonnementId, nouvelleReference, montantFC]
+            );
+
+            await connexion.execute(
+                `UPDATE abonnements_utilisateurs
+                 SET statut = 'en_attente_paiement'
+                 WHERE id = ?
+                   AND statut IN ('en_attente_paiement', 'paiement_echoue', 'annule')`,
+                [abonnementId]
+            );
+
+            await connexion.commit();
+            return { referencePaiement: nouvelleReference, reused: false };
+
+        } catch (error) {
+            if (connexion) await connexion.rollback();
+            throw error;
+        } finally {
+            if (connexion) connexion.release();
+        }
+    }
+
+    async function creerCheckoutAvecRotation({
+        configurationCheckout,
+        formule,
+        abonnementId,
+        referencePublique,
+        referencePaiement,
+        utilisateurId
+    }) {
+        let referenceCourante = referencePaiement;
+
+        try {
+            const session = await creerSessionCheckout({
+                configurationCheckout,
+                formule,
+                abonnementId,
+                referencePublique,
+                referencePaiement: referenceCourante
+            });
+
+            return { ...session, referencePaiement: referenceCourante };
+
+        } catch (error) {
+            if (error.code !== "OPTGATEWAY_SESSION_CLOSED") {
+                error.referencePaiement = referenceCourante;
+                throw error;
+            }
+
+            const nouvelleTentative = await creerNouvelleTentativePaiement({
+                utilisateurId,
+                abonnementId,
+                montantFC: formule.prixFC,
+                referenceAClore: referenceCourante
+            });
+            referenceCourante = nouvelleTentative.referencePaiement;
+
+            try {
+                const session = await creerSessionCheckout({
+                    configurationCheckout,
+                    formule,
+                    abonnementId,
+                    referencePublique,
+                    referencePaiement: referenceCourante
+                });
+                return { ...session, referencePaiement: referenceCourante };
+            } catch (nouvelleErreur) {
+                nouvelleErreur.referencePaiement = referenceCourante;
+                throw nouvelleErreur;
+            }
         }
     }
 
@@ -253,7 +440,16 @@ function creerModuleAbonnements({
             dateDebut: dateISO(ligne.date_debut),
             dateFin: dateISO(ligne.date_fin),
             dateCreation: dateISO(ligne.date_creation),
-            paiementStatut: ligne.paiement_statut || "en_attente"
+            paiementStatut: ligne.paiement_statut || "en_attente",
+            referencePaiement: ligne.reference_paiement || null,
+            dateConfirmationPaiement: dateISO(ligne.date_confirmation_paiement),
+            webhook: {
+                notified: Boolean(ligne.webhook_event_id),
+                eventId: ligne.webhook_event_id || null,
+                eventType: ligne.webhook_event_type || null,
+                processingStatus: ligne.webhook_statut || null,
+                receivedAt: dateISO(ligne.webhook_date_reception)
+            }
         };
     }
 
@@ -307,6 +503,7 @@ function creerModuleAbonnements({
                 UNIQUE KEY uq_paiement_abonnement_reference (reference_interne),
                 UNIQUE KEY uq_paiement_fournisseur_reference (fournisseur, reference_fournisseur),
                 KEY idx_paiements_abonnement (abonnement_id, statut),
+                KEY idx_paiements_abonnement_dernier (abonnement_id, id),
                 CONSTRAINT fk_paiements_abonnement
                     FOREIGN KEY (abonnement_id)
                     REFERENCES abonnements_utilisateurs (id)
@@ -439,28 +636,33 @@ function creerModuleAbonnements({
         let valeurs;
 
         if (bornes) {
-            conditionJour = "c.date_creation >= ? AND c.date_creation < ?";
+            conditionJour = "p.date_confirmation >= ? AND p.date_confirmation < ?";
             valeurs = [utilisateurId, offreId, bornes.debut, bornes.fin];
         } else {
             // Repli pour les installations MySQL sans tables de fuseaux horaires.
-            // Dans ce cas, CURDATE() utilise le fuseau configuré sur MySQL.
-            conditionJour = "DATE(c.date_creation) = CURDATE()";
+            // Le jour civil de Kinshasa reste à privilégier via obtenirBornesJourKinshasa().
+            conditionJour = "DATE(p.date_confirmation) = CURDATE()";
             valeurs = [utilisateurId, offreId];
         }
 
         const [lignes] = await db.execute(
             `SELECT c.id
              FROM commandes c
+             INNER JOIN paiements_commandes p
+                ON p.commande_id = c.id
+               AND p.statut = 'confirme'
+               AND p.date_confirmation IS NOT NULL
              WHERE c.utilisateur_id = ?
                AND c.offre_id = ?
                AND c.mode_achat = 'vente_unique'
-               AND c.statut IN ('en_attente', 'en_cours', 'terminee')
                AND ${conditionJour}
-             ORDER BY c.id DESC
+             ORDER BY p.date_confirmation DESC, c.id DESC
              LIMIT 1`,
             valeurs
         );
 
+        // Une vente unique est consommée par le paiement confirmé,
+        // jamais par le clic, la création de commande ou le résultat de Thor.
         return lignes.length > 0;
     }
 
@@ -480,9 +682,30 @@ function creerModuleAbonnements({
                 a.id, a.utilisateur_id, a.reference_publique,
                 a.formule_code, a.montant_fc, a.duree_jours,
                 a.statut, a.date_debut, a.date_fin, a.date_creation,
-                p.statut AS paiement_statut
+                p.statut AS paiement_statut,
+                p.reference_interne AS reference_paiement,
+                p.date_confirmation AS date_confirmation_paiement,
+                w.event_id AS webhook_event_id,
+                w.event_type AS webhook_event_type,
+                w.statut AS webhook_statut,
+                w.date_reception AS webhook_date_reception
              FROM abonnements_utilisateurs a
-             LEFT JOIN paiements_abonnements p ON p.abonnement_id = a.id
+             LEFT JOIN paiements_abonnements p
+                ON p.id = (
+                    SELECT p2.id
+                    FROM paiements_abonnements p2
+                    WHERE p2.abonnement_id = a.id
+                    ORDER BY p2.id DESC
+                    LIMIT 1
+                )
+             LEFT JOIN optgateway_webhook_events w
+                ON w.id = (
+                    SELECT w2.id
+                    FROM optgateway_webhook_events w2
+                    WHERE w2.reference_interne = p.reference_interne
+                    ORDER BY w2.id DESC
+                    LIMIT 1
+                )
              WHERE a.utilisateur_id = ?
              ORDER BY a.id DESC
              LIMIT 12`,
@@ -493,6 +716,9 @@ function creerModuleAbonnements({
         return {
             active: subscriptions.find(item => item.statut === "actif") || null,
             pending: subscriptions.find(item => item.statut === "en_attente_paiement") || null,
+            retryable: subscriptions.find(item =>
+                ["paiement_echoue", "annule"].includes(item.statut)
+            ) || null,
             history: subscriptions
         };
     }
@@ -639,12 +865,13 @@ function creerModuleAbonnements({
 
             // Créer la page de paiement hébergée OPTgateway après le commit SQL.
             try {
-                const sessionCheckout = await creerSessionCheckout({
+                const sessionCheckout = await creerCheckoutAvecRotation({
                     configurationCheckout,
                     formule,
                     abonnementId,
                     referencePublique,
-                    referencePaiement
+                    referencePaiement,
+                    utilisateurId: req.utilisateur.id
                 });
 
                 console.log(
@@ -668,7 +895,7 @@ function creerModuleAbonnements({
                         dateFin: null
                     },
                     payment: {
-                        referenceInterne: referencePaiement,
+                        referenceInterne: sessionCheckout.referencePaiement,
                         montantFC: formule.prixFC,
                         statut: "en_attente",
                         fournisseur: "optgateway",
@@ -688,7 +915,10 @@ function creerModuleAbonnements({
 
                 // Ne clôturer la demande que si OPTGateway n'a pas confirmé
                 // que la session existe déjà comme terminée.
-                await marquerDemandePaiementEchouee(abonnementId, referencePaiement);
+                await marquerDemandePaiementEchouee(
+                    abonnementId,
+                    error.referencePaiement || referencePaiement
+                );
 
                 const messageFournisseur = String(
                     error?.response?.data?.error?.message ||
@@ -697,10 +927,11 @@ function creerModuleAbonnements({
                     "Erreur inconnue"
                 );
 
-                return res.status(error.code === "OPTGATEWAY_SESSION_CLOSED" ? 409 : 502).json({
+                return res.status(502).json({
                     success: false,
                     code: error.code || "OPTGATEWAY_CHECKOUT_FAILED",
-                    message: `OPTgateway n'a pas pu fournir une session payable : ${messageFournisseur}`
+                    retryable: true,
+                    message: `OPTgateway n'a pas pu fournir une session payable. Vous pourrez réessayer sans recréer votre compte : ${messageFournisseur}`
                 });
             }
         }
@@ -719,6 +950,7 @@ function creerModuleAbonnements({
                 });
             }
 
+            let referencePaiement = null;
             try {
                 const [lignes] = await pool.execute(
                     `SELECT
@@ -732,10 +964,16 @@ function creerModuleAbonnements({
                         p.reference_interne,
                         p.statut AS paiement_statut
                      FROM abonnements_utilisateurs a
-                     INNER JOIN paiements_abonnements p ON p.abonnement_id = a.id
+                     LEFT JOIN paiements_abonnements p
+                        ON p.id = (
+                            SELECT p2.id
+                            FROM paiements_abonnements p2
+                            WHERE p2.abonnement_id = a.id
+                            ORDER BY p2.id DESC
+                            LIMIT 1
+                        )
                      WHERE a.id = ?
                        AND a.utilisateur_id = ?
-                     ORDER BY p.id DESC
                      LIMIT 1`,
                     [id, req.utilisateur.id]
                 );
@@ -748,14 +986,12 @@ function creerModuleAbonnements({
                 }
 
                 const paiement = lignes[0];
-                if (
-                    paiement.abonnement_statut !== "en_attente_paiement" ||
-                    paiement.paiement_statut !== "en_attente"
-                ) {
+                if (["actif", "expire"].includes(paiement.abonnement_statut) ||
+                    paiement.paiement_statut === "confirme") {
                     return res.status(409).json({
                         success: false,
                         code: "SOUSCRIPTION_NON_PAYABLE",
-                        message: "Cette demande n'est plus en attente de paiement. Actualisez votre abonnement."
+                        message: "Cette formule est déjà payée ou n'est plus payable. Actualisez votre abonnement."
                     });
                 }
 
@@ -774,23 +1010,45 @@ function creerModuleAbonnements({
 
                 const configurationCheckout = obtenirConfigurationCheckout(formule);
                 if (configurationCheckout.erreur) {
-                    return res.status(503).json({
+                    return res.status(422).json({
                         success: false,
                         code: configurationCheckout.code || "OPTGATEWAY_NOT_CONFIGURED",
+                        retryable: true,
                         message: configurationCheckout.erreur
                     });
                 }
 
-                const sessionCheckout = await creerSessionCheckout({
+                // Après un échec/une annulation, générer une nouvelle référence.
+                // Si une tentative est déjà ouverte, la conserver.
+                if (
+                    !paiement.reference_interne ||
+                    paiement.paiement_statut !== "en_attente"
+                ) {
+                    const nouvelleTentative = await creerNouvelleTentativePaiement({
+                        utilisateurId: req.utilisateur.id,
+                        abonnementId: Number(paiement.id),
+                        montantFC: Number(paiement.montant_fc),
+                        referenceAClore: paiement.reference_interne || null
+                    });
+                    referencePaiement = nouvelleTentative.referencePaiement;
+                } else {
+                    referencePaiement = paiement.reference_interne;
+                }
+
+                const sessionCheckout = await creerCheckoutAvecRotation({
                     configurationCheckout,
                     formule,
                     abonnementId: Number(paiement.id),
                     referencePublique: paiement.reference_publique,
-                    referencePaiement: paiement.reference_interne
+                    referencePaiement,
+                    utilisateurId: req.utilisateur.id
                 });
 
                 return res.json({
                     success: true,
+                    message: sessionCheckout.alreadyCompleted
+                        ? "OPTgateway indique que cette session est terminée. CLIC attend la confirmation du webhook avant d'activer la formule."
+                        : "Nouvelle session de paiement disponible. Vous allez être redirigé vers OPTgateway.",
                     subscription: {
                         id: Number(paiement.id),
                         reference: paiement.reference_publique,
@@ -801,26 +1059,31 @@ function creerModuleAbonnements({
                         statut: "en_attente_paiement"
                     },
                     payment: {
-                        referenceInterne: paiement.reference_interne,
+                        referenceInterne: sessionCheckout.referencePaiement,
                         fournisseur: "optgateway",
                         sessionId: sessionCheckout.sessionId,
                         checkoutUrl: sessionCheckout.checkoutUrl,
                         sessionStatus: sessionCheckout.status,
-                        alreadyCompleted: sessionCheckout.alreadyCompleted
+                        alreadyCompleted: sessionCheckout.alreadyCompleted,
+                        statut: "en_attente"
                     }
                 });
 
             } catch (error) {
                 console.error("[ABONNEMENTS] Reprise Checkout impossible :", error.message);
-                return res.status(error.code === "OPTGATEWAY_SESSION_CLOSED" ? 409 : 502).json({
+                await marquerDemandePaiementEchouee(
+                    id,
+                    error.referencePaiement || referencePaiement
+                );
+                return res.status(502).json({
                     success: false,
                     code: error.code || "OPTGATEWAY_CHECKOUT_RESUME_FAILED",
-                    message: error.message || "Impossible de reprendre le paiement OPTgateway."
+                    retryable: true,
+                    message: error.message || "Impossible de reprendre le paiement OPTgateway. Vous pouvez réessayer."
                 });
             }
         }
     );
-
 
     app.post(
         "/api/subscriptions/:id/cancel",
@@ -1079,6 +1342,17 @@ function creerModuleAbonnements({
                 throw new Error("L'abonnement n'a pas pu être activé après confirmation du paiement.");
             }
 
+            // Une seule tentative doit pouvoir activer cette formule.
+            // Les autres sessions ouvertes sont clôturées côté CLIC.
+            await connexion.execute(
+                `UPDATE paiements_abonnements
+                 SET statut = 'annule'
+                 WHERE abonnement_id = ?
+                   AND id <> ?
+                   AND statut = 'en_attente'`,
+                [paiement.abonnement_id, paiement.paiement_id]
+            );
+
             await connexion.commit();
             return {
                 success: true,
@@ -1100,10 +1374,6 @@ function creerModuleAbonnements({
             throw new Error("Référence ou statut final de paiement invalide.");
         }
 
-        const statutAbonnement = statutPaiement === "annule"
-            ? "annule"
-            : "paiement_echoue";
-
         let connexion;
         try {
             connexion = await pool.getConnection();
@@ -1123,8 +1393,6 @@ function creerModuleAbonnements({
                 return { found: false, alreadyConfirmed: false };
             }
 
-            // Garder le même ordre de verrouillage que la création de commande
-            // et la confirmation positive du paiement.
             await connexion.execute(
                 "SELECT id FROM utilisateurs WHERE id = ? FOR UPDATE",
                 [references[0].utilisateur_id]
@@ -1139,8 +1407,7 @@ function creerModuleAbonnements({
                  FROM paiements_abonnements p
                  INNER JOIN abonnements_utilisateurs a ON a.id = p.abonnement_id
                  WHERE p.reference_interne = ?
-                 LIMIT 1
-                 FOR UPDATE`,
+                 LIMIT 1 FOR UPDATE`,
                 [String(referenceInterne)]
             );
 
@@ -1150,7 +1417,6 @@ function creerModuleAbonnements({
             }
 
             const ligne = lignes[0];
-            // Un avis d'échec retardé ne doit jamais annuler un paiement déjà confirmé.
             if (
                 ligne.paiement_statut === "confirme" ||
                 ligne.abonnement_statut === "actif"
@@ -1166,24 +1432,49 @@ function creerModuleAbonnements({
             await connexion.execute(
                 `UPDATE paiements_abonnements
                  SET fournisseur = 'optgateway', statut = ?
-                 WHERE id = ? AND statut <> 'confirme'`,
+                 WHERE id = ? AND statut IN ('en_attente', 'echoue', 'annule')`,
                 [statutPaiement, ligne.paiement_id]
             );
 
-            await connexion.execute(
-                `UPDATE abonnements_utilisateurs
-                 SET statut = ?
-                 WHERE id = ?
-                   AND statut IN ('en_attente_paiement', 'paiement_echoue', 'annule')`,
-                [statutAbonnement, ligne.abonnement_id]
+            const [autresTentatives] = await connexion.execute(
+                `SELECT id
+                 FROM paiements_abonnements
+                 WHERE abonnement_id = ?
+                   AND statut = 'en_attente'
+                 LIMIT 1 FOR UPDATE`,
+                [ligne.abonnement_id]
             );
+
+            if (autresTentatives.length > 0) {
+                // Un nouvel essai est déjà ouvert : un ancien webhook négatif
+                // ne doit pas fermer la formule ni bloquer le bouton de reprise.
+                await connexion.execute(
+                    `UPDATE abonnements_utilisateurs
+                     SET statut = 'en_attente_paiement'
+                     WHERE id = ?
+                       AND statut IN ('en_attente_paiement', 'paiement_echoue', 'annule')`,
+                    [ligne.abonnement_id]
+                );
+            } else {
+                const statutAbonnement = statutPaiement === "annule"
+                    ? "annule"
+                    : "paiement_echoue";
+
+                await connexion.execute(
+                    `UPDATE abonnements_utilisateurs
+                     SET statut = ?
+                     WHERE id = ?
+                       AND statut IN ('en_attente_paiement', 'paiement_echoue', 'annule')`,
+                    [statutAbonnement, ligne.abonnement_id]
+                );
+            }
 
             await connexion.commit();
             return {
                 found: true,
                 alreadyConfirmed: false,
                 abonnementId: Number(ligne.abonnement_id),
-                statut: statutAbonnement
+                retryable: true
             };
 
         } catch (error) {
@@ -1193,6 +1484,7 @@ function creerModuleAbonnements({
             if (connexion) connexion.release();
         }
     }
+
 
          return {
         initialiserTables,

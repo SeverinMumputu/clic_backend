@@ -515,6 +515,7 @@ async function initialiserTableWebhookOptgateway() {
          WHERE TABLE_SCHEMA = DATABASE()
            AND TABLE_NAME = 'optgateway_webhook_events'
            AND INDEX_NAME = 'idx_optgateway_webhook_reference'`
+           `reference_interne VARCHAR(190) NULL`
     );
 
     if (index.length === 0) {
@@ -523,6 +524,7 @@ async function initialiserTableWebhookOptgateway() {
              ON optgateway_webhook_events (reference_interne, date_reception)`
         );
     }
+
 }
 
 //table des paiement de commande
@@ -722,63 +724,43 @@ function journaliserErreurWebhook(etape, error, tentative = 1) {
     }));
 }
 
-async function enregistrerWebhookDurable(eventId, typeEvenement, payloadJson, referenceInterne) {
-    const nombreTentatives = 2;
-    let derniereErreur = null;
+async function enregistrerWebhookDurable(
+    eventId,
+    typeEvenement,
+    payloadJson,
+    referenceInterne
+) {
+    let connexion;
+    try {
+        connexion = await pool.getConnection();
 
-    for (let tentative = 1; tentative <= nombreTentatives; tentative++) {
-        let connexion = null;
+        const [resultat] = await connexion.execute(
+            `INSERT INTO optgateway_webhook_events (
+                event_id, event_type, reference_interne, payload_json, statut
+             ) VALUES (?, ?, ?, ?, 'recu')
+             ON DUPLICATE KEY UPDATE
+                id = LAST_INSERT_ID(id),
+                reference_interne = COALESCE(reference_interne, VALUES(reference_interne))`,
+            [
+                eventId,
+                String(typeEvenement || '').slice(0, 100),
+                referenceInterne || null,
+                payloadJson
+            ]
+        );
 
-        try {
-            connexion = await pool.getConnection();
-
-          `INSERT INTO optgateway_webhook_events (
-            event_id, event_type, reference_interne, payload_json, statut
-        ) VALUES (?, ?, ?, ?, 'recu')
-        ON DUPLICATE KEY UPDATE
-            id = LAST_INSERT_ID(id),
-    reference_interne = COALESCE(reference_interne, VALUES(reference_interne))`,
-[eventId, typeEvenement.slice(0, 100), referenceInterne, payloadJson]
-
-            // LAST_INSERT_ID(id) renvoie aussi l'identifiant de la ligne existante
-            // en cas de notification répétée (contrainte UNIQUE sur event_id).
-            const webhookRowId = String(result.insertId || "");
-
-            if (!/^\d+$/.test(webhookRowId) || webhookRowId === "0") {
-                throw new Error("MySQL n'a pas retourné l'identifiant de l'événement enregistré.");
-            }
-
-            return {
-                id: webhookRowId,
-                duplicate: Number(result.affectedRows) === 0
-            };
-
-        } catch (error) {
-            derniereErreur = error;
-            journaliserErreurWebhook("INSERT_QUEUE", error, tentative);
-
-            const code = String(error && error.code || "");
-            const estTransitoire = ERREURS_MYSQL_TRANSITOIRES_WEBHOOK.has(code);
-
-            if (!estTransitoire || tentative === nombreTentatives) {
-                break;
-            }
-
-            // Laisser le pool écarter une connexion défaillante avant la reprise.
-            await new Promise(resolve => setTimeout(resolve, 150));
-
-        } finally {
-            if (connexion) {
-                try {
-                    connexion.release();
-                } catch (releaseError) {
-                    journaliserErreurWebhook("RELEASE_CONNECTION", releaseError, tentative);
-                }
-            }
+        const id = String(result.insertId || '');
+        if (!/^\d+$/.test(id) || id === '0') {
+            throw new Error("MySQL n'a pas retourné l'identifiant de l'événement webhook.");
         }
-    }
 
-    throw derniereErreur || new Error("Impossible d'enregistrer le webhook dans MySQL.");
+        return {
+            id,
+            duplicate: Number(result.affectedRows) === 0
+        };
+    } finally {
+        if (connexion) connexion.release();
+    }
 }
 
 async function confirmerPaiementCommande({
@@ -1367,10 +1349,10 @@ app.post("/webhooks/optgateway", async (req, res) => {
     const referenceInterneWebhook = String(donneesWebhook.reference || "").trim() || null;
 
     try {
-    const enregistrement = await enregistrerWebhookDurable(
+const enregistrement = await enregistrerWebhookDurable(
     eventId,
     typeEvenement,
-    req.body.toString("utf8"),
+    req.body.toString('utf8'),
     referenceInterneWebhook
 );
 
