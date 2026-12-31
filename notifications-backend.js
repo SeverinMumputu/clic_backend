@@ -329,8 +329,21 @@ function creerModuleNotifications({ app, pool, exigerAuthentification, verifierO
                 unreadTotal: Object.values(unreadCounts).reduce((total, count) => total + count, 0)
             });
         } catch (error) {
-            console.error("[CLIC NOTIFICATIONS] GET impossible :", error.message);
-            return res.status(500).json({ success: false, message: "Impossible de charger vos notifications." });
+            // Journaliser les informations SQL côté serveur pour identifier
+            // une table absente, une colonne manquante ou un refus de permission.
+            // Ne jamais renvoyer le détail SQL au navigateur.
+            console.error("[CLIC NOTIFICATIONS] GET impossible :", JSON.stringify({
+                code: error && error.code ? String(error.code) : "UNKNOWN",
+                errno: error && error.errno ? Number(error.errno) : null,
+                sqlState: error && error.sqlState ? String(error.sqlState) : null,
+                sqlMessage: error && error.sqlMessage ? String(error.sqlMessage).slice(0, 1000) : null,
+                message: error && error.message ? String(error.message).slice(0, 1000) : "Erreur inconnue"
+            }));
+            return res.status(500).json({
+                success: false,
+                code: "NOTIFICATIONS_READ_FAILED",
+                message: "Impossible de charger vos notifications. Vérifiez la table notifications_utilisateurs et les droits SQL du compte TiDB."
+            });
         }
     });
 
