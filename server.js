@@ -740,6 +740,7 @@ async function enregistrerWebhookDurable(
     referenceInterne
 ) {
     let connexion;
+
     try {
         connexion = await pool.getConnection();
 
@@ -758,19 +759,26 @@ async function enregistrerWebhookDurable(
             ]
         );
 
-        const id = String(result.insertId || '');
+        // Le résultat de mysql2 est stocké dans « resultat ».
+        // Il faut conserver exactement ce nom dans les lectures suivantes.
+        const id = String(resultat.insertId || '');
+
         if (!/^\d+$/.test(id) || id === '0') {
             throw new Error("MySQL n'a pas retourné l'identifiant de l'événement webhook.");
         }
 
         return {
             id,
-            duplicate: Number(result.affectedRows) === 0
+            // INSERT = 1 ligne ; ON DUPLICATE KEY UPDATE = 0 ou 2 lignes
+            // selon que la mise à jour modifie effectivement une valeur.
+            duplicate: Number(resultat.affectedRows) !== 1
         };
     } finally {
         if (connexion) connexion.release();
     }
 }
+
+
 
 async function confirmerPaiementCommande({
     referenceInterne,
@@ -2916,7 +2924,7 @@ app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async
                 req.utilisateur.id,
                 offre.offre_id,
                 offre.code_offre);
-                
+
                 return res.status(409).json({
                     success: false,
                     code: "OFFRE_DEJA_ACHETEE_AUJOURDHUI",
