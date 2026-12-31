@@ -30,7 +30,8 @@ function creerModuleAbonnements({
     pool,
     exigerAuthentification,
     verifierOrigineNavigateur,
-    getOptgateway
+    getOptgateway,
+    notifierAbonnement
 }) {
     if (
         !app ||
@@ -927,6 +928,9 @@ function creerModuleAbonnements({
                     abonnementId,
                     error.referencePaiement || referencePaiement
                 );
+                if (typeof notifierAbonnement === "function") {
+    await notifierAbonnement(abonnementId, { success: false, statut: "echoue" });
+    }
 
                 const messageFournisseur = String(
                     error?.response?.data?.error?.message ||

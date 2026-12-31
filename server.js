@@ -582,6 +582,7 @@ async function initialiserApplication() {
                 await initialiserCatalogue();
                 await initialiserTableWebhookOptgateway();
                 await initialiserTablePaiementsCommandes();
+                await notificationService.initialiserTables();
             } else {
                 console.log(
                     "[MYSQL] Schéma de production déjà préparé : migrations ignorées au démarrage."
@@ -633,14 +634,23 @@ app.use((req, res, next) => {
 // MODULE ABONNEMENTS — ROUTES APRÈS INITIALISATION
 // =====================================================
 
-const creerModuleAbonnements = require("./abonnements");
+const creerModuleNotifications = require("./notifications-backend");
 
+const notificationService = creerModuleNotifications({
+    app,
+    pool,
+    exigerAuthentification,
+    verifierOrigineNavigateur
+});
+
+const creerModuleAbonnements = require("./abonnements");
 const abonnementService = creerModuleAbonnements({
     app,
     pool,
     exigerAuthentification,
     verifierOrigineNavigateur,
-    getOptgateway: () => optgateway
+    getOptgateway: () => optgateway,
+    notifierAbonnement: (...args) => notificationService.notifierAbonnement(...args)
 });
 
 // =====================================================
@@ -980,6 +990,8 @@ async function terminerPaiementCommande({ referenceInterne, statut, message }) {
     }
 }
 
+
+
 // =====================================================
 // TRAITEMENT ASYNCHRONE ET IDEMPOTENT DES WEBHOOKS
 // =====================================================
@@ -1039,6 +1051,8 @@ async function traiterWebhookOptGateway(webhookRowId) {
             "checkout.session.expired"
         ]);
 
+        
+
         if (evenementsPositifs.has(typeEvenement)) {
     const referenceInterne = String(donnees.reference || "").trim();
     const referenceFournisseur = String(
@@ -1081,6 +1095,8 @@ async function traiterWebhookOptGateway(webhookRowId) {
             fournisseur: "optgateway",
             montantFC
         });
+    
+        await notificationService.notifierCommande(resultat.commandeId, { success: true });
 
         resumeConfirmation =
             `Commande #${resultat.commandeId} confirmée` +
@@ -1093,6 +1109,8 @@ async function traiterWebhookOptGateway(webhookRowId) {
             fournisseur: "optgateway",
             montantFC
         });
+
+        await notificationService.notifierAbonnement(resultat.abonnementId, { success: true });
 
         resumeConfirmation =
             `Abonnement #${resultat.abonnementId} confirmé` +
@@ -1139,7 +1157,8 @@ async function traiterWebhookOptGateway(webhookRowId) {
             message: `Paiement OPTgateway non abouti : ${typeEvenement}.`
         });
         libellePaiement = `commande #${resultat.commandeId}`;
-    } else {
+    }
+     else {
         // Préserver la clôture des demandes d'abonnement déjà intégrées.
         resultat = await abonnementService.terminerDemandePaiementAbonnement({
             referenceInterne,
@@ -1147,6 +1166,18 @@ async function traiterWebhookOptGateway(webhookRowId) {
         });
         libellePaiement = `abonnement #${resultat.abonnementId}`;
     }
+
+    if (paiementsCommandes.length > 0) {
+    await notificationService.notifierCommande(resultat.commandeId, {
+        success: false,
+        statut: statutFinal
+    });
+} else if (resultat.abonnementId) {
+    await notificationService.notifierAbonnement(resultat.abonnementId, {
+        success: false,
+        statut: statutFinal
+    });
+}
 
     await pool.execute(
         `UPDATE optgateway_webhook_events
@@ -1600,6 +1631,9 @@ app.post("/api/auth/google", verifierOrigineNavigateur, async (req, res) => {
         );
 
         await connexion.commit();
+        if (nouveauCompte) {
+    await notificationService.notifierBienvenue(utilisateurId);
+    }
 
         res.cookie(NOM_COOKIE_SESSION, jetonSession, optionsCookie(DUREE_SESSION_MS));
 
@@ -2878,6 +2912,11 @@ app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async
 
             if (dejaAchetee) {
                 await connexion.rollback();
+                await notificationService.notifierVenteUniqueBloquee(
+                req.utilisateur.id,
+                offre.offre_id,
+                offre.code_offre);
+                
                 return res.status(409).json({
                     success: false,
                     code: "OFFRE_DEJA_ACHETEE_AUJOURDHUI",
@@ -3038,6 +3077,12 @@ app.post("/api/orders", verifierOrigineNavigateur, exigerAuthentification, async
                 statut: "echoue",
                 message: "La session de paiement OPTgateway n'a pas pu être créée. Veuillez recommencer la commande."
             });
+
+            await notificationService.notifierCommande(commandeId, {
+            success: false,
+            statut: "echoue"
+            });
+            
         } catch (erreurCloture) {
             console.error("[OPTGATEWAY] Impossible de clôturer la commande après échec du checkout :", erreurCloture.message);
         }
