@@ -313,13 +313,16 @@ function creerModuleNotifications({ app, pool, exigerAuthentification, verifierO
                 filtre = " AND categorie = ?";
                 params.push(categorie);
             }
-            params.push(100);
+            // TiDB renvoie ER_WRONG_ARGUMENTS (1210) lorsque la limite
+            // est transmise comme paramètre préparé dans cette requête.
+            // La limite est fixe et non contrôlée par l'utilisateur :
+            // on l'inscrit donc directement dans le SQL.
             const [rows] = await pool.execute(
                 `SELECT id, categorie, titre, resume, message, icone, date_creation, date_lecture
                  FROM notifications_utilisateurs
                  WHERE utilisateur_id = ?${filtre}
                  ORDER BY date_creation DESC, id DESC
-                 LIMIT ?`,
+                 LIMIT 100`,
                 params
             );
             return res.json({
