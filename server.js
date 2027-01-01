@@ -1450,12 +1450,34 @@ app.post("/api/auth/google", verifierOrigineNavigateur, async (req, res) => {
     // Le nonce est à usage unique : on efface le cookie dès réception.
     effacerCookie(res, NOM_COOKIE_NONCE);
 
-    if (!credential || !nonceCookie) {
-        return res.status(400).json({
-            success: false,
-            message: "La réponse Google est incomplète. Veuillez recommencer."
-        });
-    }
+ if (!credential) {
+    console.warn("[AUTH GOOGLE] Jeton Google absent.", {
+        origin: req.get("Origin") || null
+    });
+
+    return res.status(400).json({
+        success: false,
+        code: "GOOGLE_CREDENTIAL_MISSING",
+        message: "Google n'a pas transmis le jeton d'identification."
+    });
+}
+
+if (!nonceCookie) {
+    console.error("[AUTH GOOGLE] Cookie nonce absent.", {
+        origin: req.get("Origin") || null,
+        cookieHeaderPresent: Boolean(req.headers.cookie),
+        sameSite: process.env.COOKIE_SAME_SITE || "Lax"
+    });
+
+    return res.status(400).json({
+        success: false,
+        code: "GOOGLE_NONCE_COOKIE_MISSING",
+        message: "Le navigateur n'a pas transmis le cookie de sécurité. Veuillez recommencer."
+    });
+}
+
+// Le nonce est à usage unique.
+effacerCookie(res, NOM_COOKIE_NONCE);
 
     if (!process.env.GOOGLE_CLIENT_ID) {
         return res.status(503).json({
